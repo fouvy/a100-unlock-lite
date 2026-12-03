@@ -790,7 +790,9 @@ status_state_cold() {
 }
 
 status_state_runtime() {
-	local key=$1 cfgv=$2 livev=$3 bootv=$4
+	local key=$1 cfgv=$2 livev=$3
+	local want want_label
+
 	if [ -z "${livev}" ]; then
 		if [ -z "${cfgv}" ]; then
 			printf '✓ 默认\n'
@@ -799,11 +801,30 @@ status_state_runtime() {
 		fi
 		return 0
 	fi
-	if [ "${livev}" = "${cfgv}" ]; then
-		printf '✓\n'
+
+	# An absent key means "follow the module default", not "0", so the value to
+	# compare against is the module's own default. Comparing an empty string
+	# against whatever the knob happens to hold makes every unconfigured row
+	# report drift at every boot, and a warning that is always on is a warning
+	# nobody reads. Both sides are already in the operator's unit here:
+	# value_seen_in_module_param renders NDIV back into MHz.
+	if [ -z "${cfgv}" ]; then
+		want=$(a100_runtime_default "${key}") || return 1
+		want_label='默认'
+	else
+		want=${cfgv}
+		want_label=${cfgv}
+	fi
+
+	if [ "${livev}" = "${want}" ]; then
+		if [ -z "${cfgv}" ]; then
+			printf '✓ 默认\n'
+		else
+			printf '✓\n'
+		fi
 		return 0
 	fi
-	printf '⚠ 运行期值(%s)与配置(%s)不一致\n' "${livev:-—}" "${cfgv:-默认}"
+	printf '⚠ 运行期值(%s)与配置(%s)不一致\n' "${livev}" "${want_label}"
 }
 
 # --------------------------------------------------------------------- apply

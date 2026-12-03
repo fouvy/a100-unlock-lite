@@ -718,6 +718,43 @@ test_runtime_knobs_write_sysfs() {
 	end_case
 }
 
+test_status_runtime_rows_do_not_cry_wolf() {
+	begin "status stays quiet for an unconfigured runtime knob, and converts MHz before comparing"
+	new_root
+	# The module carries its own defaults. With nothing configured, every runtime
+	# row is settled - a row that warns every single boot is a row nobody reads,
+	# and it hides the one warning that matters.
+	printf '0\n'  >"${ROOT}/sys/module/a100_unlock/parameters/a100_mclk_ndiv"
+	printf '0\n'  >"${ROOT}/sys/module/a100_unlock/parameters/a100_hbm_idle_ms"
+	printf '20\n' >"${ROOT}/sys/module/a100_unlock/parameters/a100_hbm_idle_ndiv"
+	cli status
+	case_pass || return
+	local row
+	row=$(printf '%s\n' "${CLI_OUT}" | grep '显存频率' | head -1)
+	expect_contains "${row}" "✓" "unconfigured mclk at the module default is settled" || return
+	row=$(printf '%s\n' "${CLI_OUT}" | grep 'HBM 空闲NDIV' | head -1)
+	expect_contains "${row}" "✓" "unconfigured idle NDIV at the module default is settled" || return
+
+	# The config keeps MHz, the module keeps NDIV. Without the conversion a
+	# correct 1728 MHz (= NDIV 64) looks wrong for the rest of the machine's life.
+	cli set --mclk 1728
+	case_pass || return
+	cli status
+	case_pass || return
+	row=$(printf '%s\n' "${CLI_OUT}" | grep '显存频率' | head -1)
+	expect_contains "${row}" "✓" "--mclk 1728 matches NDIV 64" || return
+
+	# A genuine mismatch is still reported, and names the live NDIV.
+	printf '56\n' >"${ROOT}/sys/module/a100_unlock/parameters/a100_mclk_ndiv"
+	cli status
+	case_pass || return
+	row=$(printf '%s\n' "${CLI_OUT}" | grep '显存频率' | head -1)
+	expect_contains "${row}" "⚠" "a real mismatch is still a warning" || return
+	expect_contains "${row}" "56" "the live NDIV is named"
+	ok
+	end_case
+}
+
 test_unset_accepts_both_spellings() {
 	begin "unset takes FMA and A100_UNLOCK_FMA alike"
 	new_root
@@ -1058,6 +1095,7 @@ main() {
 	run_test test_targets_detect_writes_full_bdfs
 	run_test test_status_shows_reboot_pending
 	run_test test_runtime_knobs_write_sysfs
+	run_test test_status_runtime_rows_do_not_cry_wolf
 	run_test test_unset_accepts_both_spellings
 	run_test test_readback_failure_restores_backup
 	run_test test_generated_file_extra_token_only_warns
@@ -1075,7 +1113,7 @@ main() {
 		exit 1
 	fi
 	# Every case that reached ok() counted; a case that died early counted nothing.
-	if [ "${PASSED}" -lt 19 ]; then
+	if [ "${PASSED}" -lt 20 ]; then
 		printf 'test: only %d cases passed, which is fewer than this file has\n' "${PASSED}" >&2
 		exit 1
 	fi
