@@ -1,4 +1,6 @@
-> 事实来源：源码（已编译通过），未经真机验证。
+> 事实来源：源码 + 一轮真机实测（2026-12-03，转成 A100 80GB PCIe 的 CMP 170HX，
+> Debian 13 / 6.12.118 / 驱动 615.71.09）。实测记录见
+> [VALIDATION.md](VALIDATION.md#实测记录2026-12-03)；本文件里标"未验证"的项才是未测的。
 
 # RISKS — 风险登记册
 
@@ -26,7 +28,7 @@
   `targets=` 置空两级退路，以及一次真正的断电。
   按 [VALIDATION.md](VALIDATION.md) 逐阶段推进，任一阶段不通过就停在那里，不要跳步。
 
-## R2 · ECC 已开但不可见：不能靠 nvidia-smi 判断，改用温度
+## R2 · ECC 已开但不可见：没有可用的错误观测，只能压低出险概率
 
 - **实测（2026-12-03，转换 A100 80GB PCIe）**：`ecc=2` 在转换卡上**成功**。
   `ECC silicon prerequisite met: subrevision=2 min=1` →
@@ -47,16 +49,20 @@
   *"below about 90 C the stray bit noise is ECC-corrected, and real errors start
   above 93 C regardless of the clock you set."*
   转换卡超频正是最需要 ECC 的场景。
-- **影响**：看不到任何 ECC 计数器；出现 CE/UCE 时没有 Xid，只能从结果异常或温度察觉。
+- **影响**：看不到任何 ECC 计数器；出现 CE/UCE 时没有 Xid，也**没有任何别的观测手段**——
+  温度不是其中之一（见下条）。你能做的只有让错误更难发生，以及在自己的计算里加校验。
 - **规避**：
   1. **超频时保持 `ecc=2`**。为了"干净"而关掉，得到的是"没有保护也没有告警"，
      比开着但没有计数器更糟。
-  2. 用 **HBM 温度**作为替代判据——注意这是**本项目的推论，不是社区文档的结论**：
-     文档只给了"90 °C 以下由 ECC 纠正、93 °C 以上出现真实错误、且与频率无关"这个事实，
-     以及"keep the HBM cool"这句建议，没有给出把温度当监控指标的做法，也没公开那两个
-     数字的测量条件。在这个前提下，看 `nvidia-smi --query-gpu=temperature.memory`、
-     90 °C 警戒、93 °C 以上停止超频负载是合理的替代方案（实测本卡空闲 53–58 °C），
-     但不要把它当成你这张卡的硬阈值。
+  2. **把 HBM 温度当热风险预防手段，不是错误观测手段。** 这两件事必须分清：
+     - 社区文档给的事实是"90 °C 以下杂散位噪声由 ECC 纠正、93 °C 以上出现真实错误，
+       且与频率无关"，以及"keep the HBM cool"。**它没有给出用温度监控 ECC 的做法，
+       也没公开那两个数字的测量条件。**
+     - 本项目据此建议：`nvidia-smi --query-gpu=temperature.memory`，90 °C 警戒，
+       93 °C 以上停止超频负载（实测本卡空闲 53–58 °C）。这是**本项目的推论**，
+       且边界值不是你这张卡的硬阈值。
+     - **温度低不等于数据对。** 它只说明"还没到容易出错的温度"，
+       不能告诉你已经发生的单比特/双比特错误，也不能替代结果校验。
   3. 想要 ECC 可见性只能换 A100 InfoROM（外部 SPI 编程器 graft），本模块不涉及。
   4. 确认 ECC 真的开着的办法：`probe` 里 `top.ecc_ctrl` 的 bit6（SIDEBAND_EN）
      与 bit0（MASTER_EN）都为 1，实测值 `0x20000061`。
@@ -95,14 +101,18 @@
   `echo 1 > /sys/bus/pci/devices/<bdf>/remove` + `rescan`，或重启；
   需要恢复解锁效果时按 R7 走 rebind。
 
-## R5 · `iommu=pt` 是硬前置
+## R5 · 该卡的 DMA 必须对设备直通（`iommu=pt` 是常见手段，不是判据）
 
-- **现象**：不带 `iommu=pt` 时，事务在早期阶段就失败，常见
+- **现象**：卡处于 IOMMU 翻译域时，事务在早期阶段就失败，常见
   `a100_unlock: unlock failed` 配 `stage=dma` / `stage=preos`，或 `firmware did not stop`。
 - **影响**：SEC2/Booter 使用物理可见的 DMA 缓冲区；在开启 IOMMU 翻译的路径上地址翻译不在
   验证范围，失败模式不可预测，最坏留卡在半途状态需要 FLR/冷关机。
-- **规避**：内核命令行必须有 `iommu=pt`（`install.sh` 只提示、不代改，要自己写进 bootloader
-  并重建 initramfs）。启动后用 `cat /proc/cmdline` 确认。
+- **判据是"DMA 直通"，不是"命令行里有 `iommu=pt`"**。两种状态都满足：
+  1. 内核命令行带 `iommu=pt`（该卡走 identity 映射）；或
+  2. IOMMU 在 BIOS 里关闭，该卡根本不在任何 IOMMU 组里
+     （`ls /sys/bus/pci/devices/<bdf>/iommu` 不存在、`ls -d /sys/kernel/iommu_groups/*` 为空、
+     `dmesg` 无 `DMAR`/`IVRS`）。实测这台机器属于这一类，命令行因此**没有** `iommu=pt`。
+- **规避**：按上面两条之一确认直通，启动后用事实核对，不要只 grep 命令行。
   若环境强制要求翻译模式（例如必需 vfio 隔离），把该卡移出解锁范围
   （`targets=` 不列它），不要指望本模块在这种模式下工作。
 
@@ -258,7 +268,20 @@
   `CONFIG_MODULE_DECOMPRESS=y`，实际加载仍可能被拒（Debian 6.12.118 实测如此）。
 - **影响**：模块从未加载、boot 事务从未执行，但没人会发现——除 GPU 仍带着上一次
   开机留下的易失状态，看起来"解锁还在"。
-- **规避**：`packaging/install.sh` 在 `depmod` 之前把安装好的 `.ko.xz` 解压成 `.ko`。
-  内核升级后若模块被重建，重跑一次安装脚本，或手动
-  `unxz /lib/modules/$(uname -r)/updates/dkms/a100_unlock.ko.xz` 再 `depmod -a`。
-  判定方法：`lsmod | grep a100_unlock` 有输出，且 `dmesg | grep 'a100_unlock: unlocked'` 有记录。
+- **规避**：`packaging/install.sh` 在 `depmod` 之前把安装好的 `.ko.xz` 解压成 `.ko`，
+  然后才重建 initramfs，所以安装那一刻是自洽的。
+- **但这道修复只覆盖安装脚本跑的那一次。** `dkms.conf` 是 `AUTOINSTALL="yes"`，
+  内核升级时 DKMS 会自动重建模块，走的是 `make modules_install`，同一个内核配置下
+  会**再次**写出 `.ko.xz`。安装脚本不会在那时运行，所以升级后必须手动补回三步：
+
+  ```sh
+  sudo ./packaging/install.sh            # 最简单：重跑一次，它自带 unxz + depmod + initramfs
+  # 或者手工三步，顺序不能变：
+  sudo unxz -f /lib/modules/$(uname -r)/updates/dkms/a100_unlock.ko.xz
+  sudo depmod -a "$(uname -r)"
+  sudo update-initramfs -u -k "$(uname -r)"    # 只改硬盘上的 .ko 而不重建 initramfs 是无效的
+  ```
+
+  顺序为什么不能反：initramfs 里存的是**那一刻**硬盘上的模块副本。先重建 initramfs
+  再解压，开机加载的仍是压缩版，症状和原来一模一样。
+- **判定方法**：`lsmod | grep a100_unlock` 有输出，且 `dmesg | grep 'a100_unlock: unlocked'` 有记录。

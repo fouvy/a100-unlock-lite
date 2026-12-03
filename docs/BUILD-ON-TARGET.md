@@ -141,9 +141,12 @@ the expected state on a machine without a converted card.
 `install-dkms` stages both directories, which is what dkms needs: `Kbuild`
 links `runtime/*.o` by path, so a flattened package would fail to build.
 
-Two things are still unverified, and neither is a packaging detail:
+One thing here is measured and one is not:
 
-* the module has never run on hardware, so no functional claim here is measured;
+* the module has run on hardware (2026-12-03, one converted A100 80GB PCIe,
+  Debian 13 / 6.12.118 / driver 615.71.09). What that run covered, and what it
+  did not, is recorded in [VALIDATION.md](VALIDATION.md#实测记录2026-12-03);
 * the target machine's NVIDIA driver version is not read or checked by this
   module. The firmware source is pinned to 610.43.03; compatibility between that
-  firmware and whatever driver is installed has no evidence either way.
+  firmware and whatever driver is installed has no evidence beyond the single
+  version pair above.

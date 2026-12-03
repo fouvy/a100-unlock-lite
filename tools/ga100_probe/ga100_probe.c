@@ -75,7 +75,7 @@ static const struct ga100_probe_entry ga100_probe_table[] = {
 };
 
 struct ga100_probe_card {
-	struct pci_dev *pdev;
+	struct pci_dev *pdev;		/* our reference, dropped in exit */
 	void __iomem *bar;
 };
 
@@ -90,6 +90,19 @@ static bool ga100_probe_inaccessible(u32 value)
 	       (value & 0xfff00000u) == 0xbad00000u;
 }
 
+/*
+ * Whether the BAR may be touched right now.
+ *
+ * A reference keeps the struct alive after the device is gone, but the MMIO
+ * window is not safe to read then: the bridge may already be gone and an
+ * access can surface as a machine check rather than an error pattern. So both
+ * conditions are required: still present, and powered in D0.
+ */
+static bool ga100_probe_present(struct ga100_probe_card *card)
+{
+	return pci_device_is_present(card->pdev);
+}
+
 static ssize_t dump_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
 	size_t size = PAGE_SIZE;
@@ -101,10 +114,11 @@ static ssize_t dump_show(struct kobject *kobj, struct kobj_attribute *attr, char
 
 	for (c = 0; c < ga100_probe_count; c++) {
 		struct ga100_probe_card *card = &ga100_probe_cards[c];
-		bool d0 = card->pdev->current_state == PCI_D0;
+		bool present = ga100_probe_present(card);
+		bool readable = present && card->pdev->current_state == PCI_D0;
 
-		n = scnprintf(buf + len, size, "=== %s d0=%d ===\n",
-			      pci_name(card->pdev), d0);
+		n = scnprintf(buf + len, size, "=== %s present=%d readable=%d ===\n",
+			      pci_name(card->pdev), present, readable);
 		len += n;
 		size -= n;
 		if (size <= 1)
@@ -114,11 +128,12 @@ static ssize_t dump_show(struct kobject *kobj, struct kobj_attribute *attr, char
 			const struct ga100_probe_entry *e = &ga100_probe_table[i];
 			u32 value;
 
-			value = d0 ? readl(card->bar + e->offset) : 0;
+			value = readable ? readl(card->bar + e->offset) : 0;
 
 			n = scnprintf(buf + len, size, "%-18s %#010x = %#010x%s\n",
 				      e->name, e->offset, value,
-				      !d0 ? "  (device not in D0)"
+				      !present ? "  (device not present)"
+					  : !readable ? "  (device not in D0)"
 					  : (ga100_probe_inaccessible(value) ?
 					     "  (unreadable)" : ""));
 			len += n;
@@ -126,8 +141,17 @@ static ssize_t dump_show(struct kobject *kobj, struct kobj_attribute *attr, char
 			if (size <= 1)
 				break;
 		}
-		if (size <= 1)
+		if (size <= 1) {
+			/*
+			 * One card is ~1.3 kB, so three of them already exceed a
+			 * 4 KiB page. Say so instead of printing a silently
+			 * truncated dump that looks complete.
+			 */
+			n = scnprintf(buf + len, size, "(truncated: %d of %d cards shown)\n",
+				      c + 1, ga100_probe_count);
+			len += n;
 			break;
+		}
 	}
 	return len;
 }
@@ -162,7 +186,13 @@ static int ga100_probe_attach(struct pci_dev *pdev)
 		dev_warn(&pdev->dev, GA100_PROBE_NAME ": BAR0 map failed\n");
 		return -ENOMEM;
 	}
-	card->pdev = pdev;
+	/*
+	 * Our own reference: the one pci_get_device() handed us is passed on to
+	 * the next iteration and released there, so without this the stored
+	 * pointer dangles the moment the device is removed - and dump_show()
+	 * and pci_iounmap() both still use it.
+	 */
+	card->pdev = pci_dev_get(pdev);
 	ga100_probe_count++;
 	dev_info(&pdev->dev, GA100_PROBE_NAME ": attached, bar0=%#llx\n",
 		 (unsigned long long)pci_resource_start(pdev, 0));
@@ -208,6 +238,8 @@ static void __exit ga100_probe_exit(void)
 	for (c = 0; c < ga100_probe_count; c++) {
 		if (ga100_probe_cards[c].bar)
 			pci_iounmap(ga100_probe_cards[c].pdev, ga100_probe_cards[c].bar);
+		if (ga100_probe_cards[c].pdev)
+			pci_dev_put(ga100_probe_cards[c].pdev);
 	}
 	ga100_probe_count = 0;
 

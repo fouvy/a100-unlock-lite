@@ -277,10 +277,13 @@ cat <<EOF
      There is no \`all\` keyword; it is refused. /etc/modprobe.d/${PKG}.conf was
      installed with its options line commented out, so the module stays inert
      until you either uncomment it there or pass this on the command line.
-   2. pass through the IOMMU, which the BAR and DMA work assumes
+   2. make sure this card's DMA reaches the device untranslated
         iommu=pt
-     plus intel_iommu=on on Intel hosts or amd_iommu=on on AMD hosts, if the
-     kernel does not enable the IOMMU by default already.
+     That is the usual way, not the requirement itself: if the IOMMU is off in
+     firmware and the card sits in no IOMMU group at all, no kernel argument is
+     needed (measured on the reference machine). Check the fact, not the command
+     line. If the kernel turns the IOMMU on by default, add intel_iommu=on on
+     Intel hosts or amd_iommu=on on AMD hosts alongside iommu=pt.
 
   With GRUB, edit /etc/default/grub and append both to GRUB_CMDLINE_LINUX, then
   run update-grub (Debian/Ubuntu) or grub2-mkconfig -o /boot/grub2/grub.cfg

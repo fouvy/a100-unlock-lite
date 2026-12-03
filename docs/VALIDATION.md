@@ -22,18 +22,20 @@
 | 项 | 结果 | 证据 |
 |---|---|---|
 | 开机事务 | 通过 | `a100_unlock: unlocked`（两张卡） |
-| FP64 | 通过 | `feat.ss0=0x88888888`、`ss1=0x8`、`readout_1=0` |
+| FP64 | 写入到位（驱动侧未验证） | `feat.ss0=0x88888888`、`ss1=0x8`、`readout_1=0`；未记录驱动侧算力观测 |
 | ECC 写入 | 通过（硬件层） | `ecc_ctrl=0x20000061`（bit0 MASTER_EN + bit6 SIDEBAND_EN），`hbm_ecc=1`，scrub 80 GiB |
 | ECC 可见性 | **不可能** | InfoROM 无 EEN；`GPU_QUERY_ECC_STATUS` 对 GA100 是 STUB。保护照常工作 |
-| HBM 温度（空闲） | 53–58 °C | 社区边界：90 °C 警戒，93 °C 以上出现真实错误 |
-| P2P | 通过 | 事务 `matched=1` |
+| HBM 温度（空闲） | 53–58 °C | 仅作热风险参考（不构成 ECC 错误观测），社区边界 90/93 °C |
+| P2P | 写入到位（双向通路未验证） | 事务 `matched=1`、host 回读 `0x821030 == 0`；未跑多卡 P2P 通路测试 |
 | 显存超频 | 通过 | NDIV 56→64，`pll_coeff=0x00014001`，`mclk_mhz=1728` |
 | 空闲降频 | 通过（但无收益） | 30 s 后 `pll_coeff=0x00011401`（NDIV 20, 540 MHz） |
 | `nvidia-smi` 反映真实频率 | **否** | 全程报 1512 MHz（R10a） |
 | 长时间高负载稳定性 | **未验证** | — |
 
-**结论**：核心四项（FP64/P2P/ECC 写入 + 显存超频）在真机成立；ECC 没有可观测性；
-显存频率必须用 sysfs/寄存器判定，不能用 `nvidia-smi`。
+**结论**：四项里证据最硬的是**显存超频**（寄存器回读 + sysfs 一致）；FP64 与 P2P 只证明
+**配置写进去了并回读匹配**，驱动侧/通路侧尚未观测；ECC 证明**配置写入成功且 scrub 跑完**，
+但**没有可观测性**，纠错是否真的在发生无法验证。显存频率必须用 sysfs/寄存器判定，
+不能用 `nvidia-smi`。这四条要分开看，不要合并成一句"全部验证通过"。
 
 ### 两个实测踩到的坑
 
@@ -48,11 +50,12 @@
 ## 0. 前置体检（5 分钟，别跳过）
 
 - [ ] `lspci -nd ::0302` 显示 `10de:20b5`
-- [ ] DMA 对设备可见：`cat /proc/cmdline` 含 `iommu=pt`，**或者**该卡根本不在任何
-      IOMMU 组里（`ls /sys/bus/pci/devices/<bdf>/iommu` 不存在，
-      `ls -d /sys/kernel/iommu_groups/*` 为空，`dmesg` 无 `DMAR`/`IVRS`）。
-      BIOS 里关掉 IOMMU 时后一种成立，`iommu=pt` 就是多余的——判据是"DMA 直通"，
-      不是"命令行里必须有那个参数"（RISK R5）
+- [ ] 该卡的 DMA 直通，两种状态任一即可：
+      (a) `cat /proc/cmdline` 含 `iommu=pt`；或
+      (b) 该卡不在任何 IOMMU 组里——`ls /sys/bus/pci/devices/<bdf>/iommu` 不存在、
+      `ls -d /sys/kernel/iommu_groups/*` 为空、`dmesg` 无 `DMAR`/`IVRS`。
+      BIOS 里关掉 IOMMU 时 (b) 成立，命令行**不需要** `iommu=pt`（实测这台就是这样）。
+      判据是"DMA 直通"，不是"命令行里必须有那个参数"（R5）
 - [ ] Secure Boot 关闭：`mokutil --sb-state`（或已按你的环境签名）
 - [ ] 记下目标机当前的 nvidia 驱动版本：`cat /proc/driver/nvidia/version`
       → **这不是"必须等于 610.43.03"**。610.43.03 只是本模块固件包的来源版本；
@@ -151,8 +154,8 @@
 - [ ] scrub 完整走完（`stage=scrub bytes=0x1400000000 first=0x0 last=0x13fffff`，
       无 `timeout` / `coverage mismatch` / `register inaccessible`）
 - [ ] 寄存器确认：`probe` 里 `top.ecc_ctrl = 0x20000061`（bit0 MASTER_EN、bit6 SIDEBAND_EN 都为 1）
-- [ ] **不要用 `nvidia-smi` 判断**：它一定报 `N/A`（R2），`-lmci` 报
-      `Memory Clock Switching Type: Not Supported`
+- [ ] **不要用 `nvidia-smi` 判断 ECC**：它一定报 `N/A`，SRAM 计数器也是 `N/A`（R2）。
+      这是 InfoROM 决定的，换个驱动版本也不会变
 - [ ] 记录空闲 HBM 温度：`nvidia-smi --query-gpu=temperature.memory`
 
 **通过判据**：`hbm_ecc=1` + `sideband=1` + scrub 无异常 + `ecc_ctrl` 的 bit0/bit6 为 1。
@@ -162,10 +165,10 @@ ECC 的**可见性**不可得，这是 InfoROM 决定的，不是故障（R2）�
 单元 DED，且**不产生 Xid**；90 °C 以下杂散位噪声由 ECC 纠正，93 °C 以上出现真实错误，
 与设定的频率无关。
 
-**用温度当替代判据是本项目的推论，不是文档的结论**：文档只给上述事实和
-"keep the HBM cool"，没给监控方法，也没公开那两个数字的测量条件。在"计数器不可见"
-这个前提下，看 `temperature.memory`、90 °C 警戒、93 °C 以上停负载是合理选择，
-但别当成硬阈值。
+**温度只能当热风险预防，不能当错误观测**：文档只给上述事实和 "keep the HBM cool"，
+没给监控方法，也没公开那两个数字的测量条件。"看 `temperature.memory`、90 °C 警戒、
+93 °C 以上停负载"是**本项目的推论**，用来避免把卡推到容易出错的温度；它**不能**告诉你
+已经发生的单比特/双比特错误，也**不能**替代你对自己计算结果做的校验。边界值别当硬阈值。
 
 **失败时看哪里**：
 `ECC refused (...): the silicon/InfoROM prerequisite failed and ecc=2 cannot override it`
@@ -223,7 +226,8 @@ ECC 的**可见性**不可得，这是 InfoROM 决定的，不是故障（R2）�
       → 空闲 30 s 后 `mclk_mhz` 降到 NDIV 20（540 MHz），`probe` 里 `pll_coeff=0x00011401`，
         `refresh` 间隔从 `0x30` 变成 `0x180`
 - [ ] 产生 HBM 流量后，`mclk_mhz` 在轮询（20 ms）内回到 busy 频率
-- [ ] `echo 0` → 立刻恢复 busy 并停止采样
+- [ ] `echo 0` → 下一轮慢轮询内（≤1 s，且要求设备可访问）恢复 busy 并停止采样；
+      注意这不是同步动作，写参数本身不触发一次转换
 
 **通过判据**：功能上双向可见；但**默认不开**。A100 的 HBM 不会随频率降压，降频省不到电，
 只多出两次停/启帧缓冲（见 `main.c` 里 `a100_hbm_idle_ms` 的说明）。

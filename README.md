@@ -48,6 +48,9 @@ nvidia-smi --query-gpu=index,temperature.memory --format=csv
 并把 90 °C 当警戒、93 °C 以上停止超频负载。注意 90/93 这两个数字是社区在某张转换卡上
 测得的，没有公开测量条件，不要当成你这张卡的硬阈值。
 
+**但温度低不等于数据是对的。** 它只说明还没到容易出错的温度，不会告诉你已经发生的
+单比特/双比特错误——要确认结果正确，只能在自己的计算里加校验（双跑比对、和参考实现对拍）。
+
 风险面仍然存在：
 
 - 不要在这台机器上跑你不能丢的数据。**卡本身断电就能回到未解锁状态**（本模块不写
@@ -65,7 +68,10 @@ nvidia-smi --query-gpu=index,temperature.memory --format=csv
    `lspci -nd ::0302` 报 `10de:20b5`。转换前的 CMP 170HX ID 不在支持列表里，
    模块会直接说 `no supported card`。
 2. **Secure Boot 关掉**（或你自己给模块签名）。
-3. 内核命令行要有 `iommu=pt`。
+3. **该卡的 DMA 对设备直通。** 常见做法是命令行加 `iommu=pt`；如果 BIOS 里已经关掉
+   IOMMU、卡不在任何 IOMMU 组里，那就不需要这个参数（实测这台就是这样）。判据是
+   "DMA 直通"，不是"命令行里有没有那四个字"——核对方法见
+   [`docs/RISKS.md`](docs/RISKS.md) 的 R5。
 4. 目标机有当前内核的 build tree 和 `dkms`。
 
 ## 安装
@@ -99,7 +105,7 @@ sudo update-grub      # Debian/Ubuntu；Fedora/RHEL 用 grub2-mkconfig
 做对比实验时只改其中几项，例如"只开 FP64"：
 
 ```text
-a100_unlock.targets=0000:31:00.0 a100_unlock.fma=1 a100_unlock.p2p=0 a100_unlock.ecc=0 iommu=pt
+a100_unlock.targets=0000:31:00.0 a100_unlock.fma=1 a100_unlock.p2p=0 a100_unlock.ecc=0
 ```
 
 不想动 bootloader，也可以全写在 modprobe 配置里（`a100_mclk_*` 与 idle 项同样可以写在这里）：

@@ -135,23 +135,39 @@ static bool a100_card_is_dead(struct a100_card *card)
  */
 static int a100_plm_check(struct a100_card *card, u32 first)
 {
-	u32 pll_plm = readl(card->bar + first + A100_FBPA_PLL_PLM);
-	u32 ref_plm = readl(card->bar + first + A100_FBPA_REFRESH_PLM);
+	struct {
+		u32 value;
+		u32 offset;
+	} gate[] = {
+		{ readl(card->bar + first + A100_FBPA_PLL_PLM),
+		  first + A100_FBPA_PLL_PLM },
+		{ readl(card->bar + first + A100_FBPA_REFRESH_PLM),
+		  first + A100_FBPA_REFRESH_PLM },
+	};
+	unsigned int i;
 
-	if (inaccessible(pll_plm) || inaccessible(ref_plm))
-		return 0;
-	if (!(pll_plm & A100_PLM_HOST_WRITE) || !(ref_plm & A100_PLM_HOST_WRITE)) {
+	/*
+	 * Each gate is judged on its own. An unreadable window means it is not
+	 * mapped on this VBIOS (see above), but that says nothing about the
+	 * other one: short-circuiting the pair on either unreadable value would
+	 * accept a gate this card has explicitly closed.
+	 */
+	for (i = 0; i < ARRAY_SIZE(gate); i++) {
+		if (inaccessible(gate[i].value))
+			continue;	/* no window here, nothing to judge */
+		if (gate[i].value & A100_PLM_HOST_WRITE)
+			continue;
 		if (!card->plm_warned) {
 			card->plm_warned = true;
 			dev_warn(&card->pdev->dev,
 				 "a100_unlock: %s: HBM clock writes are locked "
-				 "(pll_plm=%#010x refresh_plm=%#010x): the boot-time privileged "
+				 "(reg=%#010x value=%#010x): the boot-time privileged "
 				 "transaction did not grant host write access, so NDIV cannot be "
 				 "changed at run time\n",
-				 pci_name(card->pdev), pll_plm, ref_plm);
+				 pci_name(card->pdev), gate[i].offset, gate[i].value);
 		}
 		return a100_reason(card, -EACCES, "HBM PLL/refresh PLM closed",
-				   first + A100_FBPA_PLL_PLM, pll_plm);
+				   gate[i].offset, gate[i].value);
 	}
 	return 0;
 }
@@ -1438,11 +1454,17 @@ static struct kobj_attribute mclk_mhz_attr = __ATTR(mclk_mhz, 0444, mclk_mhz_sho
  * back, so the question is answered by the card instead of by an assumption
  * baked into a transition path.
  *
- * It writes nothing, takes no device lock and changes no state. A snapshot that
- * races a transition is still far more useful than a wrong belief about which
- * addresses exist; unreadable values are marked with the same test the
- * transition code uses, so the two can never disagree about what "unreadable"
- * means.
+ * It writes nothing and changes no state. A snapshot that races a clock
+ * transition is still far more useful than a wrong belief about which addresses
+ * exist; unreadable values are marked with the same test the transition code
+ * uses, so the two can never disagree about what "unreadable" means.
+ *
+ * This is the only show() path in the module that touches BAR0, which is why it
+ * also has to be the only one that serialises with teardown: a100_card_teardown()
+ * clears card->bar under card->lock, and this takes the same lock across the
+ * whole read loop, so the mapping and the reads that use it are one atomic step
+ * against removal. The dead flag is re-checked inside the lock - the check
+ * before it only proves the card was alive when the kobject lookup completed.
  */
 struct a100_probe_entry {
 	const char *name;
@@ -1453,9 +1475,10 @@ struct a100_probe_entry {
  * Top-level FBPA aliases and the feature block sit outside the per-instance
  * window. registers.h names the first group GU_* for the core layer; the
  * runtime layer does not include that header, so the addresses are repeated
- * here together with the pinned name they came from.
+ * here together with the pinned name they came from. A100_PLL_TOP_PLM is the
+ * one that already lives in internal.h - the table references it rather than
+ * defining a second name for the same address.
  */
-#define A100_PROBE_TOP_PLL_PLM		0x009a3c7cu	/* GU_FBPA_HBMPLL_PLM_OFFSET */
 #define A100_PROBE_TOP_PLL_CFG		0x009a3c90u
 #define A100_PROBE_TOP_PLL_COEFF	0x009a3c98u
 #define A100_PROBE_TOP_FBPA_PLM		0x009a0148u	/* GU_FBPA_PLM_OFFSET */
@@ -1469,7 +1492,7 @@ struct a100_probe_entry {
 #define A100_PROBE_FEAT_SS1		0x00823820u
 
 static const struct a100_probe_entry a100_probe_table[] = {
-	{ "top.pll_plm",	A100_PROBE_TOP_PLL_PLM },
+	{ "top.pll_plm",	A100_PLL_TOP_PLM },
 	{ "top.pll_cfg",	A100_PROBE_TOP_PLL_CFG },
 	{ "top.pll_coeff",	A100_PROBE_TOP_PLL_COEFF },
 	{ "top.fbpa_plm",	A100_PROBE_TOP_FBPA_PLM },
@@ -1507,6 +1530,13 @@ static ssize_t probe_show(struct kobject *kobj, struct kobj_attribute *attr, cha
 	if (!card->bar)
 		return -ENODEV;
 
+	if (mutex_lock_interruptible(&card->lock))
+		return -EINTR;
+	if (card->dead || !card->bar) {
+		mutex_unlock(&card->lock);
+		return -ENODEV;
+	}
+
 	d0 = card->pdev->current_state == PCI_D0;
 	n = scnprintf(buf + len, size,
 		      "pci=%s d0=%d paused=%d bound=%d fb_stopped=%d needs_power_cycle=%d\n",
@@ -1537,6 +1567,7 @@ static ssize_t probe_show(struct kobject *kobj, struct kobj_attribute *attr, cha
 		if (size <= 1)
 			break;
 	}
+	mutex_unlock(&card->lock);
 	return len;
 }
 
@@ -1736,10 +1767,17 @@ static void a100_card_teardown(struct a100_card *card)
 	a100_card_drop_ownership_if_quiet(card);
 	mutex_unlock(&card->lock);
 
+	/*
+	 * Unmap under card->lock: probe_show() reads BAR0 while holding that
+	 * same lock, so this is what keeps "card->bar is non-NULL" a safe test
+	 * there. Nothing else touches the mapping after this point.
+	 */
+	mutex_lock(&card->lock);
 	if (card->bar) {
 		pci_iounmap(card->pdev, card->bar);
 		card->bar = NULL;
 	}
+	mutex_unlock(&card->lock);
 	a100_card_release(card);
 }
 
