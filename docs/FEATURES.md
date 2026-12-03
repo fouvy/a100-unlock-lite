@@ -124,9 +124,19 @@ host 侧回读 `0x821030` 是**唯一的成功判据**，日志为
 | SM-RECONFIG | `SM_RECONFIG_OVR(0..7)` | `0x000000ff` | 可选 | 受 `sm_reconfig` 控制（默认写）；幂等，保留以复现 cmpunlocker 的最终状态。原地剔除，不改变它在表里相对 WPR1 的位置 |
 | WPR1 | `0x1fa820` WPR1_HI ← `0`，`0x1fa81c` WPR1_LO ← `0x1ffffe00` | — | 必选 | **表尾**：后续每次 Booter launch 都要求 WPR1 放下 |
 
-`sm_reconfig=0` 的核对办法：事务里每条成功写入都会打 `a100_unlock: pass=n/M`，`M` 是本次
-事务的**总写入条数**（`pass=M/M` 即最后一条）。关掉 SM-RECONFIG 后 `M` 应正好**少 8**，
-其余不变；条数没变就说明过滤没生效。这一组寄存器不在 `probe` 的地址表里，直接读不到值。
+**怎么核对 `sm_reconfig`（实测）**：每条成功写入都会打 `a100_unlock: pass=n/M`，`M` 是本次
+事务的总写入条数（`pass=M/M` 即最后一条）。但**不要用 `M` 差 8 当判据**——ECC 开启时配置
+前缀会向上取整到一次 launch 的槽位边界（5 条），所以这张卡上实测 `sm_reconfig=0` 是
+`M=61`，`=1` 按同一算法是 66，只差 5；只有 ECC 关闭（无取整）时差值才是 8。
+
+可靠的判据是看地址：
+
+```sh
+sudo dmesg | grep "pass=" | grep -cE "target=0x820a4|target=0x820a5"
+```
+
+`sm_reconfig=1` 应为 8，`0` 应为 0。这一组寄存器不在 `probe` 的地址表里，读不到值，
+上面这条是唯一直接的观测手段。
 
 交接表 `ga100_handover[]` 共 13 条：先复位 WPR/MMU-lock 范围
 （`0x1fa808←0`、`0x1fa804←0x1ffff000`、MMU_LOCK_ADDR_HI/LO、`0x1fa80c←0x28`），
