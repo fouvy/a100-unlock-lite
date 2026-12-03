@@ -126,6 +126,25 @@ relink, does not resize BAR1; writes no fuses; does not load, unload or patch
 the NVIDIA driver; does not replace user-space components. The only bootloader
 write that ever happens is the one you trigger with `a100-config apply`.
 
+## Where this fits in the chain
+
+Unlocking a 170HX is a longer job than this module: dump the card, derive a
+per-card plan, open the fuse gate, prove the plan volatilely, and only then
+decide whether to burn anything. **This module takes the branch that never
+burns** — it replays the volatile overlay at every boot, which the community
+guide names explicitly as the reversible place to stop.
+
+None of the following is needed to use this module, and none of it is
+affiliated with it.
+
+| Project | What it is |
+|---|---|
+| [Allspark: CMP 170HX to A100 unlock guide](https://cmp.wiki/wiki/Allspark:_CMP_170HX_to_A100_unlock_guide) (cmp.wiki) | The community walkthrough of the whole chain — fuse dump, per-card plan, opening the gate, volatile test, burn, A100 VBIOS. The register-level claims this module implements at boot are argued there. |
+| [nvflashk-linux](https://github.com/y0usaf/nvflashk-linux) | An auditable patcher that makes a user-supplied Linux NVFlash accept a mismatched VBIOS: the step that gets a 170HX to report as an A100 in the first place. |
+| [cmp170hx-ffcalc](https://github.com/sayhellotojungle/cmp170hx-ffcalc) | Computes and cross-checks a card's FF unlock data, and reports what its fuses could still yield (VRAM / SMs / PCIe). It burns fuses — irreversible, and deliberately out of scope here. |
+| [esp32-ga100vfi](https://github.com/sayhellotojungle/esp32-ga100vfi) | An ESP32-S3 voltage-glitch rig for opening that gate on a card that will not open any other way. Same destination, hardware route, fuses burned all the same. |
+| [gpu-unlock](https://github.com/Zagitta/gpu-unlock) | Zagitta's module for GeForce 20/30/40 tensor throughput. This repository is derived from its 3.0.0-beta and shares the V67/PLM plus pre-driver-timing approach. |
+
 ## More
 
 - [`AGENTS.md`](AGENTS.md) — deployment guide written for an AI agent: checks, decision points, troubleshooting

@@ -105,6 +105,22 @@ sudo ./packaging/remove.sh
 不加载、不卸载、不 patch NVIDIA 驱动，也不替换用户态组件。唯一会发生的引导器写入，是你
 自己运行 `a100-config apply` 的那一次。
 
+## 它在整条链上的位置
+
+把一张 170HX 解锁掉，比这个模块要做的事长得多：dump 卡、按卡推导计划、打开熔丝门、
+用易失方式验证，然后才决定要不要真的烧。**本模块走的是不烧那一支**——每次开机重放一次
+易失覆盖，也就是社区指南里明确写出的那个"可逆的停手点"。
+
+下面这些都不是使用本模块的前提，也与本项目没有隶属关系。
+
+| 项目 | 是什么 |
+|---|---|
+| [Allspark：CMP 170HX → A100 解锁指南](https://cmp.wiki/wiki/Allspark:_CMP_170HX_to_A100_unlock_guide)（cmp.wiki） | 整条链的社区总纲——熔丝 dump、按卡计划、开门、易失验证、烧写、刷 A100 VBIOS。本模块开机时实现的那套寄存器级主张，论证都在这里。 |
+| [nvflashk-linux](https://github.com/y0usaf/nvflashk-linux) | 可审计的补丁器，让你自备的 Linux 版 NVFlash 接受不匹配的 VBIOS——先有这一步，170HX 才会报成 A100。 |
+| [cmp170hx-ffcalc](https://github.com/sayhellotojungle/cmp170hx-ffcalc) | 计算并交叉核验一张卡的 FF 解锁数据，评估它的熔丝还能换来多少（显存 / SM / PCIe）。它**烧熔丝**，不可逆，本项目有意不碰。 |
+| [esp32-ga100vfi](https://github.com/sayhellotojungle/esp32-ga100vfi) | 用 ESP32-S3 电压毛刺去开那道门，专门对付别的办法打不开的卡。同一个目的地，硬件路线，一样要烧熔丝。 |
+| [gpu-unlock](https://github.com/Zagitta/gpu-unlock) | Zagitta 的 GeForce 20/30/40 张量吞吐解锁模块。本仓库派生自它的 3.0.0-beta，共用 V67/PLM 加驱动加载前时序这套方法。 |
+
 ## 更多
 
 - [`AGENTS.md`](AGENTS.md) — 写给 AI agent 的部署指南：检查项、决策点、故障排查
