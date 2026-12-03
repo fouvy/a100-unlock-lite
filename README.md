@@ -26,6 +26,24 @@ FP64、P2P、ECC 在开机时那一次事务里写完；显存频率和空闲降
 - 空闲降频实测有效（30 秒无活动降到 NDIV 20），但 A100 的 HBM 不会随之降压，
   **省不到电**，所以默认关掉，只作为可选功能保留。
 
+### ECC：开着但看不见，别因此关掉
+
+`ecc=2` 在转换卡上能真正打开 HBM ECC（`hbm_ecc=1`，scrub 跑完 80 GiB），
+但 `nvidia-smi` 永远报 `N/A`——包括 SRAM 计数器。原因是这张卡的 InfoROM 里没有
+A100 的 EEN 对象，驱动的 `GPU_QUERY_ECC_STATUS` 对 GA100 直接返回 `NOT_SUPPORTED`。
+社区文档对此的结论是 *"Protection runs with or without it; the graft only restores
+visibility"*：换 A100 InfoROM 只换来可见性，不改变保护。
+
+**所以超频时应保持 `ecc=2`。** 同一份文档明确说 ECC 会捕获 93 °C 以上出现的静默
+边缘单元 DED，而这种错误**不产生 Xid**；90 °C 以下杂散位噪声由 ECC 纠正。既然看不到
+计数器，就用 **HBM 温度**当替代判据：
+
+```sh
+nvidia-smi --query-gpu=index,temperature.memory --format=csv
+```
+
+90 °C 当警戒线，93 °C 以上停止超频负载。
+
 风险面仍然存在：
 
 - 不要在这台机器上跑你不能丢的数据。**卡本身断电就能回到未解锁状态**（本模块不写

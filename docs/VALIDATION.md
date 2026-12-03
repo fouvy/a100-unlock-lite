@@ -23,8 +23,9 @@
 |---|---|---|
 | 开机事务 | 通过 | `a100_unlock: unlocked`（两张卡） |
 | FP64 | 通过 | `feat.ss0=0x88888888`、`ss1=0x8`、`readout_1=0` |
-| ECC 写入 | 通过（硬件层） | `ecc_ctrl=0x20000061`，`hbm_ecc=1`，scrub 80 GiB 走完 |
-| ECC 可见性 | **未通过** | `nvidia-smi` 报 `N/A`；`-lmci` = `Not Supported`；InfoROM 无 EEN 对象 |
+| ECC 写入 | 通过（硬件层） | `ecc_ctrl=0x20000061`（bit0 MASTER_EN + bit6 SIDEBAND_EN），`hbm_ecc=1`，scrub 80 GiB |
+| ECC 可见性 | **不可能** | InfoROM 无 EEN；`GPU_QUERY_ECC_STATUS` 对 GA100 是 STUB。保护照常工作 |
+| HBM 温度（空闲） | 53–58 °C | 社区边界：90 °C 警戒，93 °C 以上出现真实错误 |
 | P2P | 通过 | 事务 `matched=1` |
 | 显存超频 | 通过 | NDIV 56→64，`pll_coeff=0x00014001`，`mclk_mhz=1728` |
 | 空闲降频 | 通过（但无收益） | 30 s 后 `pll_coeff=0x00011401`（NDIV 20, 540 MHz） |
@@ -140,23 +141,35 @@
 检查 `fma` 参数与 privileged 表是否被 `0x823b00`/`0x8200fc`/`0x8200d8` 相关失败连带；
 写全部命中但驱动侧仍是降级态 → 大概率是 GSP/RM 自己覆盖，参照 R3 的处理思路（本模块不重放）。
 
-## 4. ECC（`ecc=1`）
+## 4. ECC（`ecc=2`，实测转换卡上必须用 2）
 
-- [ ] `ecc=1` 启动，观察是否有 `a100_unlock: ECC skipped`
-- [ ] 若未跳过：scrub 相关日志完整走完（`scrubbing … bytes of framebuffer` → `scrub progress=…`，
+- [ ] `ecc=1` 启动：转换卡会得到 `ECC requested=disabled source=EEN absent` +
+      `ECC skipped`，即板卡自述不要 ECC（InfoROM 无 EEN 对象）
+- [ ] `ecc=2` 启动：依次出现
+      `ECC silicon prerequisite met: subrevision=2 min=1` →
+      `ECC forced although the board does not ask for it` → `hbm_ecc=1`
+- [ ] scrub 完整走完（`stage=scrub bytes=0x1400000000 first=0x0 last=0x13fffff`，
       无 `timeout` / `coverage mismatch` / `register inaccessible`）
-- [ ] ECC 生效由**驱动侧独立确认**（不要以"事务成功"代替）
+- [ ] 寄存器确认：`probe` 里 `top.ecc_ctrl = 0x20000061`（bit0 MASTER_EN、bit6 SIDEBAND_EN 都为 1）
+- [ ] **不要用 `nvidia-smi` 判断**：它一定报 `N/A`（R2），`-lmci` 报
+      `Memory Clock Switching Type: Not Supported`
+- [ ] 记录空闲 HBM 温度：`nvidia-smi --query-gpu=temperature.memory`
 
-**通过判据**：要么明确"板卡未要求 ECC"（有 `ECC skipped` 且 InfoROM EEN 与之相符），
-要么 ECC 开启且 scrub 无异常，且驱动侧读数一致。
+**通过判据**：`hbm_ecc=1` + `sideband=1` + scrub 无异常 + `ecc_ctrl` 的 bit0/bit6 为 1。
+ECC 的**可见性**不可得，这是 InfoROM 决定的，不是故障（R2）。
+
+**为什么超频时必须留着 ECC**：社区实测结论是 ECC 会捕获 93 °C 以上出现的静默边缘单元
+DED，且**不产生 Xid**；90 °C 以下杂散位噪声由 ECC 纠正。既然看不到计数器，
+就用 **HBM 温度**当替代判据：90 °C 警戒，93 °C 以上停止超频负载。
+
 **失败时看哪里**：
+`ECC refused (...): the silicon/InfoROM prerequisite failed and ecc=2 cannot override it`
+→ 硅片 subrevision < 1 或 InfoROM 读不出来，`ecc=2` 也救不了（R2）；
 `a100_unlock: cannot read ECC request from InfoROM: %d` / `inforom read failed: error=… magic=… size=…`
-→ InfoROM 读取本身失败（转换卡的 InfoROM 是常见原因，R2）；
+→ InfoROM 读取本身失败；
 `ecc stage=%s … valid=%u readout=%#x control=%#x hbm=%#x ltc=%u dram=%u sideband=%u hbm_ecc=%u`
 → 这条就是 ECC 判定现场：`readout` 对应 `0x823814`（bit15 LTC / bit16 DRAM），
-`hbm_ecc` 对应 `0x9a1004` bit9，`sideband` 对应 `0x9a0470` bit6；
-`ecc=%d is not 0, 1 or 2` → 参数写错；
-不要用 `ecc=2` 硬闯（R2）。
+`hbm_ecc` 对应 `0x9a1004` bit9，`sideband` 对应 `0x9a0470` bit6。
 
 ## 5. P2P（`p2p=1`）
 

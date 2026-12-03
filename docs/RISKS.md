@@ -26,21 +26,42 @@
   `targets=` 置空两级退路，以及一次真正的断电。
   按 [VALIDATION.md](VALIDATION.md) 逐阶段推进，任一阶段不通过就停在那里，不要跳步。
 
-## R2 · ECC 在转换卡上未验证
+## R2 · ECC 已开但不可见：不能靠 nvidia-smi 判断，改用温度
 
-- **现象**：ECC 块依赖 InfoROM 的 EEN 对象 + 硅片 subrevision ≥ 1（GA100 A01P）。转换卡带着
-  CMP 170HX 的熔丝与 InfoROM，EEN 可能缺失或与 A100 期望不一致，于是
-  `a100_unlock: ECC skipped` 出现；若板卡自述开启但寄存器状态与预期不符，scrub 阶段可能报
-  `scrub coverage mismatch`、`scrub … timeout` 或 `scrub register inaccessible`。
-  注意 `ecc=2` **只能**覆盖"板卡自述关闭/无 EEN"；subrevision 不足或 InfoROM 读不到时
-  代码会拒绝写 ECC 表（`ECC refused (...): the silicon/InfoROM prerequisite failed`）。
-- **影响**：三种结果都不是好事——(a) ECC 静默未开而你以为开了（可用容量看起来一样，
-  只是没有保护）；(b) 强制打开后显存实际不可靠，出现难以归因的 CE/UCE；(c) scrub 卡住导致
-  事务失败 → FLR。
-- **规避**：首跑用 `ecc=1`（尊重板卡自述），**不要**默认 `ecc=2`。事后独立确认，
-  不要相信"事务成功"就等于 ECC 生效：对照 InfoROM EEN，并在驱动侧确认 ECC 状态。
-  出现 `ECC skipped` 而你需要 ECC 时，先查这张卡的 InfoROM/熔丝是否本来就支持，再考虑 `ecc=2`，
-  且每次只改这一个变量。
+- **实测（2026-12-03，转换 A100 80GB PCIe）**：`ecc=2` 在转换卡上**成功**。
+  `ECC silicon prerequisite met: subrevision=2 min=1` →
+  `ECC requested=disabled source=EEN absent` →
+  `ECC forced although the board does not ask for it` → `hbm_ecc=1`，
+  scrub 跑完 80 GiB（`bytes=0x1400000000`），事务 `ret=0`。
+- **但 `nvidia-smi` 永远报 `N/A`**：`gpuDeviceRmSubDeviceInitEcc()` 走
+  `NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS`，该命令对 GA100 是
+  `rpcCtrlGpuQueryEccStatus_STUB`，返回 `NOT_SUPPORTED`，于是 `bEccEnabled=FALSE`，
+  NVML 把整个 ECC 段（**包括 SRAM 计数器**）全标成 `N/A`。这与 ECC 是否真的在跑无关。
+- **根因是 InfoROM 没有 EEN 对象**，不是寄存器写失败。CMP 卡的 InfoROM 是 CMP 的，
+  刷 A100 VBIOS 不改它。社区文档对这件事的结论是：
+  *"Protection runs with or without it; the graft only restores visibility."*
+  —— A100 InfoROM + BIT-registry graft 只影响**可见性**，不影响保护本身。
+- **所以 ECC 不是白开的。** 同一份文档明确建议：
+  *"Keep ECC on under memory overclock: it catches the silent marginal-cell DED
+  that appears above about 93 C with no Xid."* 以及
+  *"below about 90 C the stray bit noise is ECC-corrected, and real errors start
+  above 93 C regardless of the clock you set."*
+  转换卡超频正是最需要 ECC 的场景。
+- **影响**：看不到任何 ECC 计数器；出现 CE/UCE 时没有 Xid，只能从结果异常或温度察觉。
+- **规避**：
+  1. **超频时保持 `ecc=2`**。为了"干净"而关掉，得到的是"没有保护也没有告警"，
+     比开着但没有计数器更糟。
+  2. 用 **HBM 温度**作为替代判据：`nvidia-smi --query-gpu=temperature.memory`。
+     实测本卡空闲 53–58 °C；把 90 °C 当警戒线，93 °C 以上停止超频负载。
+  3. 想要 ECC 可见性只能换 A100 InfoROM（外部 SPI 编程器 graft），本模块不涉及。
+  4. 确认 ECC 真的开着的办法：`probe` 里 `top.ecc_ctrl` 的 bit6（SIDEBAND_EN）
+     与 bit0（MASTER_EN）都为 1，实测值 `0x20000061`。
+- **与社区配方逐条对照（实测一致）**：文档给的 DRAM ECC 写入是
+  `ECC_CTRL 0x009a0470 |= 0x41`、`+0x1004 |= 0x200`、`+0x33c |= 0x3`、`+0x084 |= 0x1`，
+  globals `0x0017e318 |= 1` / `0x0017e21c |= 1`，由 SEC2 requester 执行（两个 global
+  是 host-write-masked）。我们的 boot 日志逐条对上：`0x9a0470 → 0x20000061`（bit0+bit6）、
+  `0x9a1004 → 0x203`、`0x9a033c → 0x400033`、`0x9a0084 → 0x1`，两个 global 也都置了 bit0。
+  **SIDEBAND_EN 意味着全容量**，不是 inline 的 ~1/16 carve。
 
 ## R3 · GSP DVFS 覆盖 NDIV，且不重放
 
