@@ -20,6 +20,13 @@ files next to the module sources. apt is cached in named docker volumes
 (`a100-unlock-apt-cache`, `a100-unlock-apt-lists`), so repeat runs are quick;
 `docker volume rm a100-unlock-apt-cache a100-unlock-apt-lists` resets it.
 
+`build/kmod/` holds nothing but the output of the most recent run: the script
+**empties it before every build**, the closing `modinfo` names exactly this
+build's `a100_unlock.ko`, and a missing or unreadable artifact is a hard error
+(`exit 3` when the expected `.ko` is not there, `exit 4` when `modinfo` fails on
+it). A leftover module from a previous build can therefore neither be mistaken
+for this run's result nor be shown by `modinfo` as if it were.
+
 Defaults are `UBUNTU=24.04`, `PLATFORM=linux/amd64` (the architecture this
 module is meant to run on), overridable in the environment:
 
@@ -89,6 +96,16 @@ See the header comment of each script for the options. `install.sh` installs
 the module through dkms (`/usr/src/a100-unlock-<VERSION>`), which is what makes
 the module rebuild itself on every kernel update; `make install-dkms` alone
 only stages those files.
+
+Once it has installed, the kernel command-line parameters are pushed out with
+the host-side CLI it also installs, `/usr/sbin/a100-config` (step 5 of
+`install.sh`): `set` records what you want in `/etc/default/a100-unlock`,
+`apply` turns that into `a100_unlock.*` tokens in `/etc/default/grub` and
+regenerates the boot configuration, `status` and `verify` tell you whether it
+actually took effect. Commands, keys and the safety model are in
+[CONFIG.md](CONFIG.md); what to check after installing, including the fact that
+this CLI has not yet been run on the target machine, is in
+[VALIDATION.md §11](VALIDATION.md#11-配置-cli-的验证).
 
 ## 4. Firmware
 

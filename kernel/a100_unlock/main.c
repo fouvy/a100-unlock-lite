@@ -43,28 +43,33 @@ static char *targets;
 module_param(targets, charp, 0444);
 MODULE_PARM_DESC(targets,
 	"comma-separated PCI addresses (0000:31:00.0) or vendor:device pairs (10de:20b5) to unlock; "
-	"empty (the default) does nothing, there is no \"all\"");
+	"empty (the default) does nothing, there is no \"all\"; read-only, set it on the "
+	"kernel command line, needs a cold boot");
 
 static bool fma = true;
-module_param(fma, bool, 0644);
-MODULE_PARM_DESC(fma, "write the SM speed selectors (default: on)");
+module_param(fma, bool, 0444);
+MODULE_PARM_DESC(fma, "write the SM speed selectors; read-only, set it on the kernel "
+		     "command line, needs a cold boot (default: on)");
 
 /* cmpunlocker's SM-RECONFIG overrides: one per-GPC TPC enable register, kept
  * so the card is left in the state that patch produces. Nothing in this module
  * depends on them, so they are a switch of their own rather than part of fma -
  * that one is the FP64/full-rate unlock, this one has no measured effect. */
 static bool sm_reconfig = true;
-module_param(sm_reconfig, bool, 0644);
+module_param(sm_reconfig, bool, 0444);
 MODULE_PARM_DESC(sm_reconfig,
-	"write the per-GPC SM-RECONFIG TPC overrides (default: on)");
+	"write the per-GPC SM-RECONFIG TPC overrides; read-only, set it on the kernel "
+	"command line, needs a cold boot (default: on)");
 
 static int ecc = 1;
-module_param(ecc, int, 0644);
-MODULE_PARM_DESC(ecc, "0=off, 1=enable when the board asks for it, 2=force (default: 1)");
+module_param(ecc, int, 0444);
+MODULE_PARM_DESC(ecc, "0=off, 1=enable when the board asks for it, 2=force; read-only, set it on the kernel "
+		     "command line, needs a cold boot (default: 1)");
 
 static bool p2p = true;
-module_param(p2p, bool, 0644);
-MODULE_PARM_DESC(p2p, "open the PCIe P2P mailbox permissions (default: on)");
+module_param(p2p, bool, 0444);
+MODULE_PARM_DESC(p2p, "open the PCIe P2P mailbox permissions; read-only, set it on the kernel "
+		     "command line, needs a cold boot (default: on)");
 
 /* Read by the runtime layer on every poll; see runtime/api.h. */
 int a100_mclk_ndiv;

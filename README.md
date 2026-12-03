@@ -84,50 +84,72 @@ nvidia-smi --query-gpu=index,temperature.memory --format=csv
 sudo ./packaging/install.sh         # 编译 + dkms + 固件 + initramfs
 ```
 
-脚本不碰 bootloader、不加载也不卸载驱动，所以只有你自己重启才会打扰到卡。
+脚本不碰 bootloader、不加载也不卸载驱动，所以只有你自己重启才会打扰到卡。它一共七步，
+第 5 步把管理 CLI `a100-config` 装到 `/usr/sbin/a100-config`。
 
-然后手工在 bootloader 加参数，并**冷启动**（断电，不是 `reboot`）。全部打开的样子：
+### 用 `a100-config` 下发参数（推荐做法）
 
-```text
-a100_unlock.targets=0000:31:00.0 a100_unlock.fma=1 a100_unlock.p2p=1 \
-a100_unlock.ecc=1 a100_unlock.a100_mclk_ndiv=0
+```sh
+sudo a100-config set --preset unlocked --targets detect   # 记录你要开什么
+sudo a100-config apply                                    # 先看 diff，再答 y
+# 完整断电重启，然后：
+sudo a100-config verify
 ```
 
-`0000:31:00.0` 换成 `lspci -D` 里你那张卡的实际地址。写成一行即可（上面折行只是为了好读），
-放进 `GRUB_CMDLINE_LINUX` 时不要带反斜杠：
+`set` 只改配置文件，`apply` 才改引导器，重启才真正生效——三层各管一件事，别把"命令成功
+退出"当成"已经生效"。`apply` 只当场确认得出"GRUB + `/etc/default/grub` + `update-grub`"
+这一种后端时才代劳：写前备份到 `/var/backups/a100-unlock/`、写后从生成物回读校验、不符自动恢复备份；
+grub2-mkconfig、systemd-boot 一律拒绝并打印手工做法。`--preset unlocked` =
+`fma=on sm_reconfig=on p2p=on ecc=force`，**不含**显存频率和空闲降频（那两个要显式点名）。
+命令表、键名、生效语义、常见误用见 [`docs/CONFIG.md`](docs/CONFIG.md)。
+
+`a100-config` 不管 DMA 直通：这张卡的 DMA 必须对设备直通，通常是命令行加 `iommu=pt`，
+BIOS 里关了 IOMMU 则不需要——判据见 [`docs/RISKS.md`](docs/RISKS.md) R5，那个参数得你自己加。
+
+### 兜底：手工写内核命令行
+
+`apply` 拒绝的机器（Fedora/RHEL、Arch、systemd-boot）用这条路径，并**冷启动**
+（断电，不是 `reboot`）。全部打开的样子（地址取自 `lspci -D`，多卡逗号分隔列全，
+单卡只写自己那个）：
+
+```text
+a100_unlock.targets=0000:41:00.0,0000:81:00.0 a100_unlock.fma=1 a100_unlock.sm_reconfig=1 \
+a100_unlock.p2p=1 a100_unlock.ecc=2
+```
+
+写成一行即可（上面折行只是为了好读），放进 `GRUB_CMDLINE_LINUX` 时不要带反斜杠：
 
 ```sh
 # /etc/default/grub
-GRUB_CMDLINE_LINUX="a100_unlock.targets=0000:31:00.0 a100_unlock.fma=1 a100_unlock.p2p=1 a100_unlock.ecc=1 a100_unlock.a100_mclk_ndiv=0"
+GRUB_CMDLINE_LINUX="a100_unlock.targets=0000:41:00.0,0000:81:00.0 a100_unlock.fma=1 a100_unlock.sm_reconfig=1 a100_unlock.p2p=1 a100_unlock.ecc=2"
 
 sudo update-grub      # Debian/Ubuntu；Fedora/RHEL 用 grub2-mkconfig
 ```
 
-做对比实验时只改其中几项，例如"只开 FP64"：
+这条路径上你**必须自己记得 `sm_reconfig` 和 `ecc=2`**：转换卡上 ECC 只有 `2` 才写得进去
+（见上面"ECC：开着但看不见"）。做对比实验时只改其中几项，例如"只开 FP64"：
+`a100_unlock.targets=0000:41:00.0 a100_unlock.fma=1 a100_unlock.sm_reconfig=0 a100_unlock.p2p=0 a100_unlock.ecc=0`。
 
-```text
-a100_unlock.targets=0000:31:00.0 a100_unlock.fma=1 a100_unlock.p2p=0 a100_unlock.ecc=0
-```
-
-不想动 bootloader，也可以全写在 modprobe 配置里（`a100_mclk_*` 与 idle 项同样可以写在这里）：
+不想动 bootloader，也可以全写在 modprobe 配置里（`a100_mclk_*` 与 idle 项同样可以写在这里）。
+`a100-config` **不碰**这个文件，只在 `status` / `verify` / `doctor` 里报告它还活着：
 
 ```sh
 # /etc/modprobe.d/a100-unlock.conf
-options a100_unlock targets=0000:31:00.0 fma=1 p2p=1 ecc=1 a100_mclk_ndiv=0
+options a100_unlock targets=0000:31:00.0 fma=1 p2p=1 ecc=2 a100_mclk_ndiv=0
 ```
 
-**两条路径选一条用，不要同时设**：两处都写时哪一处生效取决于内核解析顺序，一旦搞错，
-对比实验的两组数据就不是你以为的那样了。
+**两条通道选一条用，不要同时设**（`a100-config` 走的是内核命令行这一条）：两处都写时
+哪一处生效取决于内核解析顺序，一旦搞错，对比实验的两组数据就不是你以为的那样了。
 
 改完之后的动作不一样：
 
-- 只改内核命令行 → `update-grub` 后冷启动即可；
-- 改 `modprobe.d` → 要重建 initramfs（`install.sh` 的第 5 步，或手动
+- 用 `a100-config set` + `apply`，或手工改内核命令行 → `update-grub` 后冷启动即可；
+- 改 `modprobe.d` → 要重建 initramfs（`install.sh` 的第 6 步，或手动
   `update-initramfs -u -k all` / `dracut -f`），再冷启动，因为 initramfs 里也有这份配置的副本。
 
 **装完默认什么都不做。** 出厂 `/etc/modprobe.d/a100-unlock.conf` 里的 `options` 行是注释掉的，
 `targets` 为空时模块在读 PCI 之前就返回，不请求固件、不碰寄存器。要让功能生效，
-取消那一行的注释，或者把参数写进内核命令行。
+用 `a100-config set --targets detect` 点名你的卡，或者取消那一行的注释。
 
 用完整 PCI 地址只命中一个槽位；写 `vendor:device`（`10de:20b5`）会命中所有该 ID 的卡，
 命中多张时模块会警告。没有 `all` 关键字，写了会被拒绝。
@@ -135,22 +157,28 @@ options a100_unlock targets=0000:31:00.0 fma=1 p2p=1 ecc=1 a100_mclk_ndiv=0
 重启后确认：
 
 ```sh
+sudo a100-config verify          # 一次跑完下面这几条，给结论而不是命令转储
 lsmod | grep a100_unlock
 dmesg | grep a100_unlock        # 期望看到 "unlocked"
 ```
 
-## 六个开关
+## 八个模块参数
 
-四个在事务里生效，**改了必须重新冷启动**；两个在运行期生效，改了立刻见效。
+五个在模块 init 时读一次（冷启动），三个在运行期每轮询读一次。这个区别直接体现在
+sysfs 权限上：**冷启动的那五个在 `/sys/module/a100_unlock/parameters/` 里是只读的**。
 
-| 参数 | 默认 | 生效时机 |
-|---|---|---|
-| `fma=0/1` | 1 | 冷启动 |
-| `ecc=0/1/2` | 1 | 冷启动 |
-| `p2p=0/1` | 1 | 冷启动 |
-| `sm_reconfig=0/1` | 1 | 冷启动 |
-| `a100_mclk_ndiv=0..80` | 0（不动频率） | 运行期 |
-| `a100_hbm_idle_ms` / `a100_hbm_idle_ndiv` | 0（关）/ 20 | 运行期 |
+| 参数 | 默认 | 生效时机 | sysfs |
+|---|---|---|---|
+| `targets=<BDF,...>` | 空（inert，不点名任何卡） | 冷启动 | 只读 `0444` |
+| `fma=0/1` | 1 | 冷启动 | 只读 `0444` |
+| `ecc=0/1/2` | 1 | 冷启动 | 只读 `0444` |
+| `p2p=0/1` | 1 | 冷启动 | 只读 `0444` |
+| `sm_reconfig=0/1` | 1 | 冷启动 | 只读 `0444` |
+| `a100_mclk_ndiv=0..80` | 0（不动频率） | 运行期 | 可写 `0644` |
+| `a100_hbm_idle_ms` | 0（关） | 运行期 | 可写 `0644` |
+| `a100_hbm_idle_ndiv` | 20 | 运行期 | 可写 `0644` |
+
+下发方式（`a100-config` 的键名、`apply`、生效三层）见 [`docs/CONFIG.md`](docs/CONFIG.md)。
 
 `ecc`：`0` 不写 ECC 表；`1` 板卡说需要才写；`2` 强制，但**只能覆盖"板卡自己说不要"**，
 硅片前置条件不满足时照样拒绝。
@@ -159,8 +187,12 @@ dmesg | grep a100_unlock        # 期望看到 "unlocked"
 它跟 `fma` **不是同一个开关**：`fma` 管 FP64 和满速，是解锁的一部分；`sm_reconfig` 只是
 让卡收尾状态和那个补丁一致，本项目**没有它的任何效果证据**，写失败也不算事务失败。
 
-冷启动那四个参数在运行期改 `/sys/module/a100_unlock/parameters/` 不会生效——
-事务每次开机只跑一次，改了也没有人再读它。
+冷启动那四个参数在 sysfs 上是**只读**的（`targets` 本来就是 `0444`）：
+`echo 1 | sudo tee /sys/module/a100_unlock/parameters/fma` 现在直接
+`Permission denied`。以前它能写进去、也看不出什么不对——事务每次开机只跑一次，
+写完没有人再读它，于是"看起来成功"就是全部的后果。改这四个只有
+`a100-config set` + `apply` + 完整断电重启这一条路（运行期那三个仍然按上面的
+`tee` 或 `a100-config set --mclk …` 立即生效）。
 
 ## 看效果
 
@@ -240,11 +272,15 @@ sudo rmmod ga100_probe
 sudo ./packaging/remove.sh
 ```
 
-移除 dkms 模块、固件、modprobe 与 initramfs drop-in。**回滚后要冷启动**，让寄存器状态
+移除 dkms 模块、固件、modprobe 与 initramfs drop-in、`a100-config` 本体与
+`/etc/default/a100-unlock`，并把 `/etc/default/grub` 里所有 `a100_unlock.*` 剥离后
+**重新生成引导配置**（引导器后端不受支持、或共享库已被删时降级为警告并告诉你手工删什么，
+不中断卸载）。`--keep-config` 保留那份配置文件。**回滚后要冷启动**，让寄存器状态
 随断电清掉。VBIOS 从头到尾没有被改过，所以不需要刷回任何东西——断电之后这张卡就回到
 未解锁状态。
 
-想临时停用而不卸载：把 `targets=` 置空并冷启动。
+想临时停用而不卸载：`sudo a100-config set --targets clear && sudo a100-config apply`
+（或把 `targets=` 置空）然后冷启动。
 
 ## 它不做什么
 
@@ -252,10 +288,13 @@ sudo ./packaging/remove.sh
 - 不动 PCIe 链路，不做 relink，不 resize BAR1。
 - 不写任何熔丝，只读。
 - 不加载、不卸载、不 patch NVIDIA 驱动，也不替换用户态组件。
-- 不改 bootloader。
+- 不改 bootloader —— 除了你自己运行 `a100-config apply` 的那一刻：`install.sh`
+  从不碰引导器，`apply` 也只在你手上敲它、并且它当场认出 GRUB 后端时才动
+  （机制与拒绝范围见 [`docs/CONFIG.md`](docs/CONFIG.md#4-apply它敢做什么不敢做什么)）。
 
 ## 更多
 
+- [`docs/CONFIG.md`](docs/CONFIG.md)：`a100-config` 命令、配置文件格式、生效语义、`apply` 的安全机制
 - [`docs/FEATURES.md`](docs/FEATURES.md)：每项功能写了哪些寄存器、为什么
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)：两层结构、事务阶段、运行期门控
 - [`docs/RISKS.md`](docs/RISKS.md)：风险登记册，动手前必读
@@ -267,6 +306,10 @@ sudo ./packaging/remove.sh
 ```sh
 ./scripts/build-in-docker.sh
 ```
+
+每次构建前它会清空 `build/kmod/`，结束时 `modinfo` 精确指向**本次**产出的那个 `.ko`
+（产物缺失就硬报错），所以看不到上一次构建的产物被当成本次的结果。
+`a100-config` 的打包测试同理跑在假根目录里：`bash packaging/tests/test-a100-config.sh`。
 
 ## 许可
 

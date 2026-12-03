@@ -8,19 +8,21 @@
 #   3. fetch and extract the GA100 firmware, install it under
 #      /usr/lib/firmware/a100-unlock/<driver version>/
 #   4. install the modprobe.d and initramfs-generator drop-ins and the licenses
-#   5. rebuild the initramfs of the running kernel
-#   6. print the two kernel command-line settings still needed to arm the unlock
+#   5. install the a100-config management CLI and the shell library it shares
+#   6. rebuild the initramfs of the running kernel
+#   7. tell the user how to arm the unlock with the a100-config CLI
 #
 # It never touches the bootloader and never loads or unloads a driver: the last
 # step is telling you what to change, so the card is only ever disturbed by a
-# deliberate reboot.
+# deliberate reboot. The bootloader edit belongs to the CLI step 5 installs, and
+# runs only when you invoke a100-config yourself.
 #
 # Usage:
 #   sudo ./packaging/install.sh [options]
 #     --offline DIR     use DIR as the NVIDIA input cache, no downloads
 #     --no-firmware     skip step 3 (firmware already installed by other means)
 #     --skip-build      skip step 1 (dkms still builds the module)
-#     --no-initramfs    skip step 5; rebuild the image yourself
+#     --no-initramfs    skip step 6; rebuild the image yourself
 #     --dry-run         print what would run, change nothing
 #     -y, --yes         do not ask before installing
 #     -h, --help        this text
@@ -35,6 +37,7 @@ VERSION=$(tr -d '[:space:]' < "${ROOT}/VERSION")
 NV_VERSION=610.43.03			# keep in sync with firmware/*.py and the Makefile
 PKG=a100-unlock
 MODULE=a100_unlock
+CLI=a100-config				# the management CLI install-config stages
 FWDIR=/usr/lib/firmware/${PKG}/${NV_VERSION}
 CACHE=${CACHE:-${HOME}/.cache/a100-unlock/inputs}
 ASSETS=${ROOT}/build/firmware
@@ -78,8 +81,8 @@ need() {
 }
 
 # Prints the header comment above: line 3 through the last "#" before
-# `set -euo pipefail` (line 29). Change the range together with that block.
-usage() { sed -n '3,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+# `set -euo pipefail` (line 31). Change the range together with that block.
+usage() { sed -n '3,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
 	case $1 in
@@ -241,7 +244,22 @@ fi
 
 run depmod -a "$(uname -r)"
 
-# ------------------------------------------------------------ 5. initramfs work
+# -------------------------------------------------------- 5. management CLI
+# The operator-facing knob: a100-config writes the kernel command line for the
+# GRUB backend it can confirm and refuses everywhere else, so it is the tool the
+# next steps point at. It is a plain file copy that nothing in the initramfs
+# reads, which is why it is staged here with the other files rather than after
+# the image rebuild.
+step "Installing the ${CLI} management CLI"
+# Both halves ship together: the CLI sources the library at
+# /usr/share/${PKG}/lib/, so a tree missing either one cannot produce a working
+# CLI. need() rather than a bare test, so --dry-run still prints the plan on a
+# tree that has not got them yet.
+need "packaging/${CLI} is missing from this tree" test -f packaging/${CLI}
+need "packaging/lib/a100-common.sh is missing from this tree" test -f packaging/lib/a100-common.sh
+run make install-config
+
+# ------------------------------------------------------------ 6. initramfs work
 # rebuild_initramfs reports how it went instead of swallowing the result, so a
 # failed rebuild can no longer masquerade as a clean install:
 #   0  the image was rebuilt (or, under --dry-run, would have been)
@@ -293,7 +311,7 @@ if [ "${WITH_INITRAMFS}" -eq 1 ]; then
 	rebuild_initramfs || REBUILD_STATUS=$?
 fi
 
-# ---------------------------------------------------------------- 6. next steps
+# ---------------------------------------------------------------- 7. next steps
 step "Done. Two kernel command-line settings are still required"
 cat <<EOF
    1. arm the unlock for your card
@@ -315,11 +333,27 @@ cat <<EOF
      line. If the kernel turns the IOMMU on by default, add intel_iommu=on on
      Intel hosts or amd_iommu=on on AMD hosts alongside iommu=pt.
 
-  With GRUB, edit /etc/default/grub and append targets= to GRUB_CMDLINE_LINUX
-  (add iommu=pt too only if your card's DMA is translated, per the check above),
-  then run update-grub (Debian/Ubuntu) or grub2-mkconfig -o /boot/grub2/grub.cfg
-  (Fedora/RHEL). With systemd-boot add them to the options line of the entry in
-  /boot/loader/entries/. This installer does not modify the bootloader for you.
+   Set both with the CLI this installer just put in /usr/sbin/a100-config:
+
+        sudo a100-config set --preset unlocked --targets detect
+        sudo a100-config apply
+
+   set records what you want armed, apply writes it into the bootloader and
+   regenerates the boot configuration. apply only does that once it has
+   confirmed the machine runs GRUB through /etc/default/grub and update-grub; on
+   any other backend it refuses to touch the boot files and prints the recipe
+   for that backend instead. So try the CLI first, and fall back to the edit
+   below where it refuses -- on RHEL and Fedora (grub2-mkconfig), on Arch, and on
+   any systemd-boot host it will refuse, because that is not a backend it owns:
+
+     With GRUB, edit /etc/default/grub and append targets= to GRUB_CMDLINE_LINUX
+     (add iommu=pt too only if your card's DMA is translated, per the check above),
+     then run update-grub (Debian/Ubuntu) or grub2-mkconfig -o /boot/grub2/grub.cfg
+     (Fedora/RHEL). With systemd-boot add them to the options line of the entry in
+     /boot/loader/entries/.
+
+   Neither this installer nor the CLI touches the bootloader on its own: apply
+   runs only when you run it, so the machine is still inert until you do.
 
   Then reboot -- a full power cycle, not a driver reload: the PLM overrides are
   only accepted while the card is still in the pre-booter state nvidia leaves it

@@ -1,0 +1,1084 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Tests for packaging/a100-config. Pure bash, no bats.
+#
+#   bash packaging/tests/test-a100-config.sh          (-k keeps the scratch trees)
+#
+# Every case builds its own scratch root with mktemp -d and hands it to the CLI
+# through A100_ROOT, so nothing here can read or write the real /etc, /sys or
+# /proc. update-grub and lspci are fake scripts placed first on PATH - the real
+# update-grub is never invoked, and the fake one only regenerates the scratch
+# boot/grub/grub.cfg out of the scratch /etc/default/grub. The boot log comes in
+# through A100_DMESG_FILE, so dmesg is never called either.
+#
+# The tool targets Linux (stat -c, sysfs, module parameters), so run it there.
+# On a macOS bash 3.2 that cannot run the CLI itself:
+#   docker run --rm -v "$PWD":/w -w /w bash:5 bash packaging/tests/test-a100-config.sh
+set -euo pipefail
+
+TEST_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+PACKAGING_DIR=$(cd -- "${TEST_DIR}/.." && pwd)
+CLI="${PACKAGING_DIR}/a100-config"
+LIB="${PACKAGING_DIR}/lib/a100-common.sh"
+
+[ -f "${CLI}" ] || { printf 'test: no CLI at %s\n' "${CLI}" >&2; exit 1; }
+[ -f "${LIB}" ] || { printf 'test: no library at %s\n' "${LIB}" >&2; exit 1; }
+if [ ! -x "${CLI}" ]; then
+	printf 'test: %s is not executable\n' "${CLI}" >&2
+	exit 1
+fi
+
+# The one guard that keeps a bug in this file from reaching the machine: a case
+# must have built a scratch root, and that root may not be the real one.
+require_fake_root() {
+	if [ -z "${ROOT:-}" ] || [ ! -d "${ROOT:-}" ]; then
+		printf 'test: refusing to run a command without a scratch root\n' >&2
+		exit 1
+	fi
+	local real
+	real=$(cd -- "${ROOT}" && pwd)
+	case ${real} in
+	/ | "${HOME}" | "${PACKAGING_DIR}" | /tmp | /var/tmp | /usr | /etc)
+		printf 'test: scratch root resolved to %s, refusing\n' "${real}" >&2
+		exit 1
+		;;
+	esac
+}
+
+# The other way this file could hurt somebody is an A100_ROOT handed to it from
+# outside: every command here must run against a tree this file created itself.
+if [ -n "${A100_ROOT:-}" ]; then
+	printf 'test: A100_ROOT=%s came from the environment; this file injects its own per case\n' \
+		"${A100_ROOT}" >&2
+	exit 1
+fi
+
+PASSED=0
+FAILED=0
+CURRENT=""
+WORK=$(mktemp -d)
+ROOT=""
+BIN=""
+KVER=6.1.0-test
+DMESG_FILE=""
+CLI_OUT=""
+CLI_RC=0
+CLI_STDIN=""
+KEEP=0
+ORIG_PATH=${PATH}
+
+fail() {
+	printf '\033[31mFAIL\033[0m %s: %s\n' "${CURRENT}" "$*" >&2
+	FAILED=$(( FAILED + 1 ))
+	# Always "succeeded": a recorded failure must not also abort the run.
+	return 0
+}
+
+ok() {
+	printf '\033[32mok\033[0m   %s\n' "${CURRENT}"
+	PASSED=$(( PASSED + 1 ))
+}
+
+expect_contains() {	# <haystack> <needle> <what>
+	case $1 in
+	*"$2"*) return 0 ;;
+	esac
+	fail "$3: expected to find '$2' in
+--- output ---
+$1
+------------"
+	return 1
+}
+
+expect_not_contains() {	# <haystack> <needle> <what>
+	case $1 in
+	*"$2"*)
+		fail "$3: did not expect '$2' in
+--- output ---
+$1
+------------"
+		return 1
+		;;
+	esac
+	return 0
+}
+
+expect_eq() {	# <actual> <expected> <what>
+	if [ "$1" = "$2" ]; then
+		return 0
+	fi
+	fail "$3: expected '$2', got '$1'"
+	return 1
+}
+
+# Runs the tool against this case's tree, with the fake update-grub/lspci first
+# on PATH. stdin always comes from a file, never from the terminal running this
+# suite: that is how the "not a terminal; pass --yes" branch stays testable under
+# `docker run -t`, and it is why the interactive confirmation prompt itself is
+# deliberately not covered here - a file on stdin cannot look like a tty.
+cli() {	# <args...>
+	require_fake_root
+	local out=${WORK}/out in=${WORK}/in rc=0
+	if [ -n "${CLI_STDIN}" ]; then
+		printf '%s' "${CLI_STDIN}" >"${in}"
+	else
+		: >"${in}"
+	fi
+	env A100_ROOT="${ROOT}" A100_DMESG_FILE="${DMESG_FILE}" A100_KERNEL_RELEASE="${KVER}" \
+		PATH="${BIN}:${ORIG_PATH}" "${CLI}" "$@" <"${in}" >"${out}" 2>&1 || rc=$?
+	CLI_RC=${rc}
+	CLI_OUT=$(cat "${out}")
+	return 0
+}
+
+write_fake_bins() {
+	mkdir -p "${BIN}"
+	cat >"${BIN}/update-grub" <<'FAKE'
+#!/usr/bin/env bash
+# Stand-in for update-grub: regenerates the scratch grub.cfg from the scratch
+# /etc/default/grub the way grub-mkconfig would - by pasting both command line
+# variables into the linux line - and records that it ran.
+set -euo pipefail
+src="${A100_ROOT}/etc/default/grub"
+dst="${A100_GRUB_CFG:-${A100_ROOT}/boot/grub/grub.cfg}"
+log="${A100_ROOT}/var/log/update-grub"
+mkdir -p "${log%/*}"
+printf 'ran\n' >>"${log}"
+if [ -n "${FAKE_UPDATE_GRUB_RC:-}" ]; then
+	exit "${FAKE_UPDATE_GRUB_RC}"
+fi
+if [ -n "${FAKE_UPDATE_GRUB_EMPTY:-}" ]; then
+	: >"${dst}"
+	exit 0
+fi
+ [ -f "${src}" ] || exit 1
+ read_var() {
+ 	local var=$1 line
+ 	line=$(sed -n "s/^[[:space:]]*${var}=//p" "${src}" | tail -1)
+ 	printf '%s' "${line//\"/}"
+ }
+ # FAKE_EXTRA_LINUX puts tokens on the generated linux line that no
+ # /etc/default/grub produced - what a /etc/grub.d/40_custom entry or any other
+ # generator-side addition looks like to the post-apply readback.
+ {
+ 	printf '# generated by the fake update-grub\n'
+ 	printf "menuentry 'Linux' {\n"
+ 	printf '\tlinux /vmlinuz-%s root=/dev/mapper/root ro %s %s %s\n' \
+ 		"${A100_KERNEL_RELEASE:-6.1.0-test}" "$(read_var GRUB_CMDLINE_LINUX)" \
+ 		"$(read_var GRUB_CMDLINE_LINUX_DEFAULT)" "${FAKE_EXTRA_LINUX:-}"
+ 	printf '}\n'
+ } >"${dst}"
+
+FAKE
+	cat >"${BIN}/lspci" <<'FAKE'
+#!/usr/bin/env bash
+# Stand-in for lspci -Dn: prints whatever the case put in the fixture file.
+set -euo pipefail
+if [ -n "${FAKE_LSPCI_FILE:-}" ] && [ -f "${FAKE_LSPCI_FILE}" ]; then
+	cat "${FAKE_LSPCI_FILE}"
+fi
+exit 0
+FAKE
+	# No dmesg on PATH by design: the boot log arrives through A100_DMESG_FILE.
+	chmod 0755 "${BIN}/update-grub" "${BIN}/lspci"
+}
+
+new_root() {	# [bare]  bare = no grub, no sysfs, nothing provisioned
+	ROOT=$(mktemp -d "${WORK}/root.XXXXXX")
+	BIN=$(mktemp -d "${WORK}/bin.XXXXXX")
+	DMESG_FILE="${ROOT}/dmesg.txt"
+	mkdir -p "${ROOT}/etc/default" "${ROOT}/etc/modprobe.d" "${ROOT}/boot/grub" \
+		"${ROOT}/proc" "${ROOT}/var/log" "${ROOT}/var/backups/a100-unlock" \
+		"${ROOT}/sys/module/a100_unlock/parameters" \
+		"${ROOT}/sys/kernel/a100_unlock/0000:41:00.0" \
+		"${ROOT}/lib/modules/${KVER}/updates/dkms"
+	write_fake_bins
+	: >"${DMESG_FILE}"
+	if [ "${1:-}" != "bare" ]; then
+		seed_grub
+		seed_grub_cfg
+		seed_module_loaded
+	fi
+	snapshot
+}
+
+seed_grub() {	# what an operator's machine typically already carries
+	cat >"${ROOT}/etc/default/grub" <<'GRUB'
+GRUB_DEFAULT=0
+GRUB_TIMEOUT_STYLE=hidden
+GRUB_TIMEOUT=5
+GRUB_DISTRIBUTOR=`lsb_release -i -s 2> /dev/null || echo Debian`
+GRUB_CMDLINE_LINUX="quiet pcie_aspm=off pci=noaer"
+GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"
+GRUB
+}
+
+seed_grub_cfg() {
+	local body
+	body=$(sed -n 's/^GRUB_CMDLINE_LINUX=//p' "${ROOT}/etc/default/grub" | tail -1 | tr -d '"')
+	cat >"${ROOT}/boot/grub/grub.cfg" <<CFG
+# generated by the fake update-grub
+menuentry 'Linux' {
+	linux /vmlinuz-${KVER} root=/dev/mapper/root ro ${body} quiet splash
+}
+CFG
+}
+
+seed_module_loaded() {
+	local p=${ROOT}/sys/module/a100_unlock/parameters
+	printf '0000:41:00.0,0000:81:00.0\n' >"${p}/targets"
+	printf 'Y\n' >"${p}/fma"
+	printf 'Y\n' >"${p}/sm_reconfig"
+	printf 'Y\n' >"${p}/p2p"
+	printf '2\n' >"${p}/ecc"
+	printf '0\n' >"${p}/a100_mclk_ndiv"
+	printf '0\n' >"${p}/a100_hbm_idle_ms"
+	printf '20\n' >"${p}/a100_hbm_idle_ndiv"
+	printf 'pci=0000:41:00.0 bound=1 d0=1 mclk=1512MHz ndiv=56 mclk_valid=1 ndiv_src=boot idle=0 fma=1 ecc=1 p2p=1 fb_stopped=0 needs_power_cycle=0 resume_lost=0\n' \
+		>"${ROOT}/sys/kernel/a100_unlock/status"
+	cat >"${ROOT}/sys/kernel/a100_unlock/0000:41:00.0/probe" <<'PROBE'
+pci=0000:41:00.0 d0=1 paused=0 bound=1 fb_stopped=0 needs_power_cycle=0
+top.ecc_ctrl     0x009a0470 = 0x20000061
+feat.ss0         0x0082381c = 0x88888888
+feat.ss1         0x00823820 = 0x00000008
+inst0.pll_coeff  0x00903c98 = 0x00014001
+PROBE
+	printf 'a100_unlock 24576 0 -\n' >"${ROOT}/proc/modules"
+	# The real pci_info()/pci_err() shape: the kernel prefixes "<driver> <BDF>: "
+	# to the driver's own message, which is 'a100_unlock: unlocked'. verify
+	# greps for that message, so a fixture without the driver prefix in it
+	# proves nothing about the real log lines.
+	printf 'a100_unlock 0000:41:00.0: a100_unlock: unlocked\na100_unlock 0000:41:00.0: a100_unlock: pass=8/8 attempt=1 target=0x82381c value=0x88888888 ret=0\n' \
+		>"${DMESG_FILE}"
+	: >"${ROOT}/lib/modules/${KVER}/updates/dkms/a100_unlock.ko"
+	printf 'BOOT_IMAGE=/vmlinuz-%s root=/dev/mapper/root ro quiet pcie_aspm=off pci=noaer\n' "${KVER}" \
+		>"${ROOT}/proc/cmdline"
+}
+
+snapshot() {
+	rm -rf "${ROOT}.snap"
+	cp -a "${ROOT}" "${ROOT}.snap"
+}
+
+tree_unchanged() {
+	if ! diff -r "${ROOT}.snap" "${ROOT}" >/dev/null 2>&1; then
+		fail "the tree changed where nothing should have been written:"
+		diff -r "${ROOT}.snap" "${ROOT}" | sed 's/^/        /' >&2
+		return 1
+	fi
+	return 0
+}
+
+grub_line() {	# <var>: the value as the shell would hand it to grub, quotes gone
+	sed -n "s/^[[:space:]]*$1=//p" "${ROOT}/etc/default/grub" | tail -1 | tr -d '"'
+}
+
+cfg_file() {
+	if [ -f "${ROOT}/etc/default/a100-unlock" ]; then
+		cat "${ROOT}/etc/default/a100-unlock"
+	fi
+}
+
+our_token_count_in_grub() {
+	sed -n 's/^GRUB_CMDLINE_LINUX=//p' "${ROOT}/etc/default/grub" | tr -d '"' | tr ' ' '\n' \
+		| grep -c '^a100_unlock\.' || true
+}
+
+begin() {
+	CURRENT=$1
+	printf '\n\033[1;36m-- %s\033[0m\n' "${CURRENT}"
+}
+
+end_case() {
+	if [ "${KEEP}" != "1" ]; then
+		rm -rf "${ROOT}" "${ROOT}.snap" "${BIN}"
+	fi
+	ROOT=""
+	BIN=""
+	CLI_STDIN=""
+}
+
+# An exit status of 0 is what was promised.
+case_pass() {
+	if [ "${CLI_RC}" = 0 ]; then
+		return 0
+	fi
+	fail "expected exit 0, got ${CLI_RC}:
+--- output ---
+${CLI_OUT}
+------------"
+	return 1
+}
+
+case_fail() {	# <what>
+	if [ "${CLI_RC}" != 0 ]; then
+		return 0
+	fi
+	fail "${1}: expected a non-zero exit, got 0:
+--- output ---
+${CLI_OUT}
+------------"
+	return 1
+}
+
+run_test() {	# a case that fails must not stop the others
+	"$@" || true
+}
+
+# ---------------------------------------------------------------- test cases
+
+test_preset_writes_config() {
+	begin "set --preset unlocked writes the four cold switches"
+	new_root
+	cli set --preset unlocked
+	case_pass || return
+	local cfg=${ROOT}/etc/default/a100-unlock
+	if [ ! -f "${cfg}" ]; then
+		fail "no ${cfg}"
+		return
+	fi
+	local content
+	content=$(cat "${cfg}")
+	expect_contains "${content}" "A100_UNLOCK_FMA=on" "fma" || return
+	expect_contains "${content}" "A100_UNLOCK_SM_RECONFIG=on" "sm_reconfig" || return
+	expect_contains "${content}" "A100_UNLOCK_P2P=on" "p2p" || return
+	expect_contains "${content}" "A100_UNLOCK_ECC=force" "ecc=force" || return
+	expect_not_contains "${content}" "A100_UNLOCK_MCLK_MHZ" "the preset must not touch the memory clock" || return
+	expect_not_contains "${content}" "A100_UNLOCK_HBM_IDLE" "the preset must not touch the idle governor" || return
+	expect_eq "$(cat "${ROOT}/sys/module/a100_unlock/parameters/fma")" "Y" \
+		"a cold switch left sysfs alone" || return
+	expect_contains "${CLI_OUT}" "apply" "the hint that apply + a reboot is still needed"
+	ok
+	end_case
+}
+
+test_dry_run_writes_nothing() {
+	begin "apply --dry-run prints the diff and writes nothing"
+	new_root
+	cli set --fma on --ecc force
+	case_pass || return
+	snapshot
+	cli apply --dry-run
+	case_pass || return
+	expect_contains "${CLI_OUT}" "pcie_aspm=off" "the user's own parameters show up in the diff" || return
+	expect_contains "${CLI_OUT}" "a100_unlock.fma=1" "the token it would add" || return
+	expect_contains "${CLI_OUT}" "a100_unlock.ecc=2" "the ecc token" || return
+	expect_contains "${CLI_OUT}" "update-grub" "the command it would run" || return
+	expect_contains "${CLI_OUT}" "备份" "the backup path it would use" || return
+	expect_not_contains "${CLI_OUT}" "确认执行" "--dry-run must not ask" || return
+	if [ -f "${ROOT}/var/log/update-grub" ]; then
+		fail "the fake update-grub ran under --dry-run"
+	fi
+	if [ -n "$(ls -A "${ROOT}/var/backups/a100-unlock")" ]; then
+		fail "--dry-run left a backup behind"
+	fi
+	tree_unchanged || return
+	ok
+	end_case
+}
+
+test_apply_preserves_user_parameters() {
+	begin "apply --yes writes our tokens and leaves the operator's alone"
+	new_root
+	cli set --fma on --ecc force --target 0000:41:00.0
+	case_pass || return
+	cli apply --yes
+	case_pass || return
+	local line
+	line=$(grub_line GRUB_CMDLINE_LINUX)
+	expect_contains "${line}" "a100_unlock.targets=0000:41:00.0" "the targets token" || return
+	expect_contains "${line}" "a100_unlock.fma=1" "the fma token" || return
+	expect_contains "${line}" "a100_unlock.ecc=2" "the ecc token" || return
+	# Byte for byte and still in the original order, ours appended after them.
+	expect_eq "${line%%a100_unlock.*}" "quiet pcie_aspm=off pci=noaer " \
+		"the user's parameters, unchanged and in order" || return
+	expect_eq "$(grub_line GRUB_CMDLINE_LINUX_DEFAULT)" "quiet splash" \
+		"GRUB_CMDLINE_LINUX_DEFAULT untouched" || return
+	expect_contains "$(cat "${ROOT}/boot/grub/grub.cfg")" "a100_unlock.ecc=2" \
+		"the regenerated grub.cfg carries it" || return
+	if [ ! -f "${ROOT}/var/log/update-grub" ]; then
+		fail "update-grub was not run"
+	fi
+	if [ -z "$(ls -A "${ROOT}/var/backups/a100-unlock")" ]; then
+		fail "no backup was taken"
+	else
+		ok
+	fi
+	end_case
+}
+
+test_apply_is_idempotent() {
+	begin "apply twice: the second run changes nothing and asks nothing"
+	new_root
+	cli set --fma on
+	case_pass || return
+	cli apply --yes
+	case_pass || return
+	local before after
+	before=$(find "${ROOT}/var/backups/a100-unlock" -type f | wc -l | tr -d '[:space:]')
+	local grub_after_cfg
+	grub_after_cfg=$(cat "${ROOT}/boot/grub/grub.cfg")
+	# No --yes here either: with nothing to write there is nothing to ask about,
+	# and a prompt nobody can answer on a pipe would hang the caller.
+	cli apply
+	case_pass || return
+	expect_contains "${CLI_OUT}" "引导器无需改动" "the no-change report" || return
+	expect_not_contains "${CLI_OUT}" "确认执行" "must not ask when there is nothing to write" || return
+	after=$(find "${ROOT}/var/backups/a100-unlock" -type f | wc -l | tr -d '[:space:]')
+	expect_eq "${after}" "${before}" "no second backup for a no-op" || return
+	expect_eq "$(cat "${ROOT}/boot/grub/grub.cfg")" "${grub_after_cfg}" "grub.cfg unchanged" || return
+	expect_eq "$(our_token_count_in_grub)" "1" \
+		"exactly one of our tokens"
+	ok
+	end_case
+}
+
+test_apply_strips_foreign_tokens() {
+	begin "apply removes a100_unlock.* the config file does not ask for"
+	new_root
+	local f=${ROOT}/etc/default/grub
+	sed 's/^GRUB_CMDLINE_LINUX="quiet pcie_aspm=off pci=noaer"/GRUB_CMDLINE_LINUX="quiet pcie_aspm=off a100_unlock.sm_reconfig=0 pci=noaer"/' \
+		"${f}" >"${f}.new" && mv "${f}.new" "${f}"
+	sed 's/^GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"/GRUB_CMDLINE_LINUX_DEFAULT="quiet splash a100_unlock.p2p=1"/' \
+		"${f}" >"${f}.new" && mv "${f}.new" "${f}"
+	expect_contains "$(cat "${f}")" "a100_unlock.sm_reconfig=0" "the fixture took effect" || return
+	cli set --fma on
+	case_pass || return
+	cli apply --yes
+	case_pass || return
+	expect_contains "${CLI_OUT}" "a100_unlock.sm_reconfig=0" "the removed token shows in the diff" || return
+	expect_contains "${CLI_OUT}" "a100_unlock.p2p=1" "the stray token in the DEFAULT line shows too" || return
+	local both
+	both=$(cat "${f}")
+	expect_not_contains "${both}" "a100_unlock.sm_reconfig=0" "sm_reconfig=0 gone from the file" || return
+	expect_not_contains "${both}" "a100_unlock.p2p=1" "the p2p token gone from the DEFAULT line" || return
+	expect_contains "${both}" "pci=noaer" "the neighbour of the removed token survived" || return
+	expect_contains "${both}" "pcie_aspm=off" "and so did the other one" || return
+	expect_contains "$(grub_line GRUB_CMDLINE_LINUX)" "a100_unlock.fma=1" \
+		"what the config does ask for is there"
+	ok
+	end_case
+}
+
+test_apply_refuses_without_backend() {
+	begin "apply refuses when update-grub is not there"
+	new_root
+	rm -f "${BIN}/update-grub"
+	snapshot
+	cli apply --yes
+	case_fail "apply without update-grub" || return
+	expect_contains "${CLI_OUT}" "拒绝" "a refusal" || return
+	expect_contains "${CLI_OUT}" "This installer does not modify the bootloader for you" \
+		"the manual guidance, quoted from install.sh" || return
+	expect_contains "${CLI_OUT}" "update-grub: 未找到" "it prints what the probe saw" || return
+	expect_not_contains "${CLI_OUT}" "确认执行" "it does not ask about something it refuses to do" || return
+	if [ -f "${ROOT}/var/log/update-grub" ]; then
+		fail "update-grub ran even though apply refused"
+	fi
+	tree_unchanged || return
+	ok
+	end_case
+}
+
+test_apply_refuses_other_backends() {
+	begin "apply refuses a missing /etc/default/grub, grub2-mkconfig and systemd-boot"
+	# no /etc/default/grub at all
+	new_root
+	rm -f "${ROOT}/etc/default/grub"
+	snapshot
+	cli apply --yes
+	case_fail "apply without /etc/default/grub" || return
+	expect_contains "${CLI_OUT}" "不存在" "it names what is missing" || return
+	tree_unchanged || return
+
+	# grub2-mkconfig next to update-grub: two backends, so nothing is written.
+	new_root
+	printf '#!/usr/bin/env bash\nexit 0\n' >"${BIN}/grub2-mkconfig"
+	chmod 0755 "${BIN}/grub2-mkconfig"
+	snapshot
+	cli apply --yes
+	case_fail "apply with two grub backends" || return
+	expect_contains "${CLI_OUT}" "grub2-mkconfig" "it says what it found" || return
+	tree_unchanged || return
+	rm -f "${BIN}/grub2-mkconfig"
+
+	# systemd-boot entries: refused as well.
+	new_root
+	mkdir -p "${ROOT}/boot/loader/entries"
+	printf 'options root=/dev/mapper/root\n' >"${ROOT}/boot/loader/entries/default.conf"
+	snapshot
+	cli apply --yes
+	case_fail "apply with systemd-boot present" || return
+	expect_contains "${CLI_OUT}" "systemd-boot" "it says what it found" || return
+	tree_unchanged || return
+	ok
+	end_case
+}
+
+test_apply_needs_a_terminal_or_yes() {
+	begin "apply without --yes and without a terminal refuses instead of hanging"
+	new_root
+	cli set --fma on
+	case_pass || return
+	# The set above legitimately wrote the config file; the baseline for "apply
+	# refused, so nothing changed" has to be taken after it, not before.
+	snapshot
+	cli apply
+	case_fail "apply on a non-terminal stdin" || return
+	expect_contains "${CLI_OUT}" "not a terminal; pass --yes" "the documented hint" || return
+	tree_unchanged || return
+	ok
+	end_case
+}
+
+test_rejects_bad_values() {
+	begin "invalid values are refused before anything is written"
+	new_root
+
+	cli set --ecc bogus
+	case_fail "--ecc bogus" || return
+	expect_contains "${CLI_OUT}" "off | auto | force" "it says what it accepts" || return
+
+	cli set --mclk 99999
+	case_fail "--mclk 99999" || return
+	expect_contains "${CLI_OUT}" "30..80" "the NDIV range behind the MHz range" || return
+
+	cli set --mclk abc
+	case_fail "--mclk abc" || return
+
+	cli set --fma maybe
+	case_fail "--fma maybe" || return
+
+	cli set --hbm-idle-ndiv 0
+	case_fail "--hbm-idle-ndiv 0" || return
+
+	cli set --hbm-idle 99999999999
+	case_fail "--hbm-idle past the module's clamp" || return
+
+	cli set --target 0000:zz:00.0
+	case_fail "a malformed PCI address" || return
+
+	cli set --target all
+	case_fail "the 'all' keyword the module also refuses" || return
+
+	cli set --fma on --fma off
+	case_fail "the same key twice in one command" || return
+
+	# 0 matching cards: detect must refuse to write an empty target list.
+	cat >"${ROOT}/other.lspci" <<'LSPCI'
+0000:31:00.0 0600: 8086:1904 (rev 07)
+0000:c3:00.0 0c03: 8086:a36d
+LSPCI
+	# Re-baseline with the fixture in place: tree_unchanged below must prove the
+	# refused sets wrote nothing, and this lspci fixture is allowed to be there.
+	snapshot
+	export FAKE_LSPCI_FILE=${ROOT}/other.lspci
+	cli set --targets detect
+	case_fail "--targets detect with no A100 in the machine" || return
+	expect_contains "${CLI_OUT}" "refusing to write an empty target list" "the reason" || return
+	unset FAKE_LSPCI_FILE
+
+	if [ -f "${ROOT}/etc/default/a100-unlock" ]; then
+		fail "a rejected set still wrote ${ROOT}/etc/default/a100-unlock"
+	fi
+	tree_unchanged || return
+
+	# A bad value hand-typed into the config file stops apply as well.
+	new_root
+	printf 'A100_UNLOCK_ECC=9\n' >"${ROOT}/etc/default/a100-unlock"
+	cli apply --yes
+	case_fail "apply with an out-of-range value in the config file" || return
+	expect_contains "${CLI_OUT}" "invalid value" "it names the problem and the line" || return
+	expect_eq "$(our_token_count_in_grub)" "0" "nothing reached /etc/default/grub" || return
+
+	# And an unknown key, which is how a typo in a module parameter name shows up.
+	new_root
+	printf 'A100_UNLOCK_FMAA=on\n' >"${ROOT}/etc/default/a100-unlock"
+	cli apply --yes
+	case_fail "apply with a key this tool does not manage" || return
+	expect_contains "${CLI_OUT}" "unknown key" "unknown keys are refused, not ignored" || return
+	ok
+	end_case
+}
+
+test_targets_detect_writes_full_bdfs() {
+	begin "--targets detect writes full BDFs, never the device id"
+	new_root
+	cat >"${ROOT}/cards.lspci" <<'LSPCI'
+0000:41:00.0 0302: 10de:20b5 (rev a1)
+0000:81:00.0 0302: 10de:20b5 (rev a1)
+0000:31:00.0 0302: 10de:1aff (rev a1)
+0000:c3:00.0 0c03: 8086:a36d
+LSPCI
+	# shellcheck disable=SC2031
+	export FAKE_LSPCI_FILE=${ROOT}/cards.lspci
+	cli set --targets detect
+	case_pass || return
+	unset FAKE_LSPCI_FILE
+	local cfg
+	cfg=$(cfg_file)
+	expect_contains "${cfg}" "A100_UNLOCK_TARGETS=0000:41:00.0,0000:81:00.0" \
+		"both cards, by full address" || return
+	expect_not_contains "${cfg}" "10de:20b5" "the device id is never written" || return
+	cli apply --yes
+	case_pass || return
+	expect_contains "$(grub_line GRUB_CMDLINE_LINUX)" "a100_unlock.targets=0000:41:00.0,0000:81:00.0" \
+		"the token carries both addresses" || return
+
+	# clear: the key goes away, so no token is produced and the module stays inert.
+	cli set --targets clear
+	case_pass || return
+	expect_not_contains "$(cfg_file)" "A100_UNLOCK_TARGETS" "clear removes the key" || return
+	cli apply --yes
+	case_pass || return
+	expect_not_contains "$(grub_line GRUB_CMDLINE_LINUX)" "a100_unlock.targets" "no targets token left"
+	ok
+	end_case
+}
+
+test_status_shows_reboot_pending() {
+	begin "status says 待重启 once the change is applied but not booted"
+	new_root
+	cli set --fma on --sm-reconfig off
+	case_pass || return
+	cli apply --yes
+	case_pass || return
+	cli status
+	case_pass || return
+	expect_contains "${CLI_OUT}" "待重启" "applied but not in this boot" || return
+	expect_contains "${CLI_OUT}" "SM-RECONFIG" "the SM-RECONFIG row is present" || return
+	expect_contains "${CLI_OUT}" "fma=1" "the readback comes from the module's status line" || return
+	# SM-RECONFIG has no read-back path at all: it must stay a dash.
+	expect_contains "${CLI_OUT}" "SM-RECONFIG" "row" || return
+	local row
+	row=$(printf '%s\n' "${CLI_OUT}" | grep 'SM-RECONFIG' | head -1)
+	expect_contains "${row}" "—" "an unobservable field is a dash, not a number" || return
+
+	# Before apply the same switch must report that nothing was pushed.
+	new_root
+	cli set --fma on
+	cli status
+	case_pass || return
+	expect_contains "${CLI_OUT}" "配置已改，未 apply" "not applied yet"
+	ok
+	end_case
+}
+
+test_runtime_knobs_write_sysfs() {
+	begin "runtime knobs land in sysfs at once, persist, and obey --once"
+	new_root
+	cli set --mclk 1728
+	case_pass || return
+	expect_eq "$(cat "${ROOT}/sys/module/a100_unlock/parameters/a100_mclk_ndiv")" "64" \
+		"1728 MHz is NDIV 64" || return
+	expect_contains "$(cfg_file)" "A100_UNLOCK_MCLK_MHZ=1728" "the config keeps MHz, the human unit" || return
+
+	cli set --mclk 1600
+	case_pass || return
+	expect_contains "${CLI_OUT}" "27" "the off-step request is reported, not silently accepted" || return
+	expect_eq "$(cat "${ROOT}/sys/module/a100_unlock/parameters/a100_mclk_ndiv")" "59" \
+		"1600 MHz rounds to the nearest NDIV" || return
+
+	cli set --hbm-idle 30000 --hbm-idle-ndiv 20
+	case_pass || return
+	expect_eq "$(cat "${ROOT}/sys/module/a100_unlock/parameters/a100_hbm_idle_ms")" "30000" "idle ms" || return
+	expect_eq "$(cat "${ROOT}/sys/module/a100_unlock/parameters/a100_hbm_idle_ndiv")" "20" "idle ndiv" || return
+	expect_contains "$(cfg_file)" "A100_UNLOCK_HBM_IDLE_MS=30000" "idle ms persisted" || return
+
+	# --once: live only.
+	local before
+	before=$(cfg_file)
+	cli set --mclk 810 --once
+	case_pass || return
+	expect_eq "$(cat "${ROOT}/sys/module/a100_unlock/parameters/a100_mclk_ndiv")" "30" "810 MHz is NDIV 30" || return
+	expect_eq "$(cfg_file)" "${before}" "--once left the config file alone" || return
+
+	# default means follow the module: the key goes, and the live value returns
+	# to the module's own default.
+	cli set --mclk default
+	case_pass || return
+	expect_not_contains "$(cfg_file)" "A100_UNLOCK_MCLK_MHZ" "the key is gone" || return
+	expect_eq "$(cat "${ROOT}/sys/module/a100_unlock/parameters/a100_mclk_ndiv")" "0" \
+		"0 restores the boot-time profile" || return
+
+	# --once with a cold switch has no meaning and must be refused.
+	cli set --fma on --once
+	case_fail "--once with a cold-boot switch" || return
+
+	# A cold switch never touches sysfs on the way.
+	new_root
+	cli set --p2p off
+	case_pass || return
+	expect_eq "$(cat "${ROOT}/sys/module/a100_unlock/parameters/p2p")" "Y" \
+		"p2p stayed as the module has it" || return
+	expect_contains "${CLI_OUT}" "apply" "the hint to push and reboot" || return
+	expect_contains "${CLI_OUT}" "断电" "the hint says a full power cycle"
+	ok
+	end_case
+}
+
+test_unset_accepts_both_spellings() {
+	begin "unset takes FMA and A100_UNLOCK_FMA alike"
+	new_root
+	cli set --fma on --ecc force
+	case_pass || return
+	cli unset FMA
+	case_pass || return
+	expect_not_contains "$(cfg_file)" "A100_UNLOCK_FMA" "FMA gone" || return
+	expect_contains "$(cfg_file)" "A100_UNLOCK_ECC=force" "ECC still there" || return
+	cli unset A100_UNLOCK_ECC
+	case_pass || return
+	expect_not_contains "$(cfg_file)" "A100_UNLOCK_ECC" "ECC gone by its full config name" || return
+	cli unset NOSUCHKEY
+	case_fail "unset of a key this tool does not manage" || return
+	ok
+	end_case
+}
+
+test_readback_failure_restores_backup() {
+	begin "a readback mismatch restores the backup"
+	new_root
+	# An update-grub that generates nothing: the file we wrote says one thing and
+	# the bootloader config another, which is the case the check exists for.
+	cat >"${BIN}/update-grub" <<'FAKE'
+#!/usr/bin/env bash
+set -euo pipefail
+log="${A100_ROOT}/var/log/update-grub"
+mkdir -p "${log%/*}"
+printf 'ran\n' >>"${log}"
+: >"${A100_GRUB_CFG:-${A100_ROOT}/boot/grub/grub.cfg}"
+exit 0
+FAKE
+	chmod 0755 "${BIN}/update-grub"
+	local before
+	before=$(cat "${ROOT}/etc/default/grub")
+	cli set --fma on
+	case_pass || return
+	cli apply --yes
+	case_fail "apply whose update-grub produced no parameters" || return
+	expect_contains "${CLI_OUT}" "回读校验" "it says the readback failed" || return
+	expect_contains "${CLI_OUT}" "恢复" "it says it restored from the backup" || return
+	expect_eq "$(cat "${ROOT}/etc/default/grub")" "${before}" \
+		"/etc/default/grub is back to what it was" || return
+	local runs
+	runs=$(wc -l <"${ROOT}/var/log/update-grub" | tr -d '[:space:]')
+	expect_eq "${runs}" "2" "update-grub ran once for the change and once after the restore" || return
+	# The backup it restored from is still there for the operator.
+	if [ -z "$(ls -A "${ROOT}/var/backups/a100-unlock")" ]; then
+		fail "the backup is gone"
+	else
+		ok
+	fi
+	end_case
+}
+
+test_generated_file_extra_token_only_warns() {
+	begin "a token nobody owns in grub.cfg warns instead of looping the restore"
+	new_root
+	cli set --fma on
+	cli apply --yes
+	case_pass || return
+	# The foreign token has to come from the generator, not from a hand-edit of
+	# the generated file: update-grub rewrites boot/grub/grub.cfg from scratch on
+	# the next apply, so a line appended here would simply disappear. The fake
+	# update-grub injects FAKE_EXTRA_LINUX into the linux line the way a
+	# /etc/grub.d/40_custom entry would.
+	export FAKE_EXTRA_LINUX="a100_unlock.not_ours=7"
+	cli set --ecc force
+	cli apply --yes
+	unset FAKE_EXTRA_LINUX
+	case_pass || return
+	expect_contains "${CLI_OUT}" "不属于本工具的" "the foreign token is named" || return
+	expect_contains "$(grub_line GRUB_CMDLINE_LINUX)" "a100_unlock.ecc=2" "and the apply still stands"
+	ok
+	end_case
+}
+
+test_verify_and_doctor() {
+	begin "verify and doctor give a verdict, not a command dump"
+	new_root
+	cli set --fma on --ecc force --target 0000:41:00.0
+	case_pass || return
+	cli apply --yes
+	case_pass || return
+	# Pretend this boot took what was written, so verify may call it consistent.
+	printf 'BOOT_IMAGE=/vmlinuz-%s root=/dev/mapper/root ro quiet pcie_aspm=off pci=noaer a100_unlock.targets=0000:41:00.0 a100_unlock.fma=1 a100_unlock.ecc=2\n' \
+		"${KVER}" >"${ROOT}/proc/cmdline"
+	printf '0000:41:00.0\n' >"${ROOT}/sys/module/a100_unlock/parameters/targets"
+	printf '1\n' >"${ROOT}/sys/module/a100_unlock/parameters/fma"
+	printf '2\n' >"${ROOT}/sys/module/a100_unlock/parameters/ecc"
+	: >"${ROOT}/boot/initramfs-${KVER}.img"
+	cli verify
+	if [ "${CLI_RC}" != 0 ]; then
+		fail "verify on a healthy machine:
+--- output ---
+${CLI_OUT}
+------------"
+		return
+	fi
+	expect_contains "${CLI_OUT}" "verify 通过" "a conclusive pass" || return
+	expect_contains "${CLI_OUT}" "unlocked" "the transaction evidence" || return
+	expect_contains "${CLI_OUT}" "pass=8/8" "the pass count" || return
+	expect_contains "${CLI_OUT}" "模块文件在位" "the .ko exists, which is the R16b lesson" || return
+
+	# The same machine with the module file removed is a failure, not a shrug.
+	rm -f "${ROOT}/lib/modules/${KVER}/updates/dkms/a100_unlock.ko"
+	cli verify
+	case_fail "verify with an armed config and no module file" || return
+	expect_contains "${CLI_OUT}" "R16b" "it points at the dkms record drift" || return
+
+	# A config that never took effect is a failure too.
+	new_root
+	cli set --fma on
+	case_pass || return
+	cli apply --yes
+	case_pass || return
+	cli verify
+	case_fail "verify when this boot did not get what was applied" || return
+	expect_contains "${CLI_OUT}" "不一致" "and it says so" || return
+
+	# doctor: an unprovisioned machine reports the missing installed copies.
+	new_root
+	cli doctor
+	case_pass || return
+	expect_contains "${CLI_OUT}" "doctor" "a verdict" || return
+	expect_contains "${CLI_OUT}" "不在位" "it notices the CLI is not installed" || return
+	mkdir -p "${ROOT}/usr/sbin" "${ROOT}/usr/share/a100-unlock/lib" "${ROOT}/usr/src/a100-unlock-0.1.0"
+	cp "${CLI}" "${ROOT}/usr/sbin/a100-config"
+	cp "${LIB}" "${ROOT}/usr/share/a100-unlock/lib/a100-common.sh"
+	printf 'PACKAGE_NAME="a100-unlock"\n' >"${ROOT}/usr/src/a100-unlock-0.1.0/dkms.conf"
+	cli doctor
+	case_pass || return
+	expect_contains "${CLI_OUT}" "已安装 CLI" "it found the installed copy" || return
+	expect_not_contains "${CLI_OUT}" "不认得" "the staged tree matches the script" || return
+
+	# A wrong version staged is a hard problem: the parameter names may differ.
+	new_root
+	mkdir -p "${ROOT}/usr/src/a100-unlock-9.9.9"
+	printf 'PACKAGE_NAME="other"\n' >"${ROOT}/usr/src/a100-unlock-9.9.9/dkms.conf"
+	cli doctor
+	case_fail "doctor with a staged tree that is not ours" || return
+
+	# An unknown parameter in the log is the other version-mismatch smell.
+	new_root
+	printf "a100_unlock: unknown parameter 'bogus'\n" >"${DMESG_FILE}"
+	cli doctor
+	case_fail "doctor with an unknown parameter in the boot log" || return
+	expect_contains "${CLI_OUT}" "unknown parameter" "it quotes the line"
+	ok
+	end_case
+}
+
+test_dry_run_blocks_every_mutation() {
+	begin "--dry-run on set writes neither the config file nor sysfs"
+	new_root
+	cli set --fma on --mclk 1728 --dry-run
+	case_pass || return
+	expect_contains "${CLI_OUT}" "+" "the run() lines are printed" || return
+	if [ -f "${ROOT}/etc/default/a100-unlock" ]; then
+		fail "--dry-run created the config file"
+	fi
+	expect_eq "$(cat "${ROOT}/sys/module/a100_unlock/parameters/a100_mclk_ndiv")" "0" \
+		"--dry-run left the live parameter alone" || return
+	tree_unchanged || return
+	ok
+	end_case
+}
+
+test_unprovisioned_machine_still_answers() {
+	begin "status and set on a machine where the module is not loaded"
+	new_root
+	rm -f "${ROOT}/sys/kernel/a100_unlock/status" "${ROOT}"/sys/module/a100_unlock/parameters/*
+	# /proc/modules stays: this machine can answer the question, and the answer
+	# is "not loaded". The "无法判断" branch needs both ${ROOT}/proc/modules and
+	# lsmod to be missing, and the bash:5 image ships lsmod, so that branch is
+	# known-uncovered here rather than unreachable in the code.
+	printf 'ext4 655360 1 -\n' >"${ROOT}/proc/modules"
+	cli status
+	case_pass || return
+	expect_contains "${CLI_OUT}" "—" "an unobservable readback is a dash" || return
+	expect_contains "${CLI_OUT}" "未加载" "a machine that can tell, says it is not loaded" || return
+	cli set --mclk 1728
+	case_pass || return
+	expect_contains "${CLI_OUT}" "not loaded" "the live write said it could not land" || return
+	cli set --mclk 1728 --once
+	case_fail "--once has nothing to write to without the module" || return
+	ok
+	end_case
+}
+
+
+# ------------------------------------------------------------------- boot strip
+# packaging/remove.sh sources this library in the middle of its own script, after
+# defining its own die/warn/step/run, and calls a100_boot_strip through *its* run()
+# so that --dry-run stays in one place. That is two contracts at once: the library
+# must not replace those four names, and a100_boot_strip must not exit the shell
+# that is trying to finish an uninstall. The markers below are what proves both.
+FAKE_REMOVE=${WORK}/fake-remove.sh
+cat >"${FAKE_REMOVE}" <<'FAKE'
+#!/usr/bin/env bash
+set -euo pipefail
+PKG=a100-unlock
+die()  { printf '%s: %s\n' "${PKG}/remove" "$*" >&2; exit 1; }
+step() { printf 'REMOVE-STEP: %s\n' "$*"; }
+warn() { printf '%s: warning: %s\n' "${PKG}/remove" "$*" >&2; }
+run() {
+	printf '    + %s\n' "$*"
+	printf 'own-run %s\n' "$*" >>"${RUN_LOG:?}"
+	if [ "${DRY_RUN:-0}" -eq 1 ]; then
+		return 0
+	fi
+	"$@"
+}
+# shellcheck disable=SC1090
+. "${LIB:?}"
+type a100_boot_strip >/dev/null 2>&1 || die "a100_boot_strip is not in the library"
+declare -f run | grep -q own-run || die "the library replaced this script's run()"
+declare -f die | grep -q 'remove' || die "the library replaced this script's die()"
+step "stripping the ${PKG} parameters"
+if run a100_boot_strip; then
+	:
+else
+	warn "a100_boot_strip failed, so the a100_unlock.* parameters are still in /etc/default/grub"
+	exit 3
+fi
+echo REMOVE-DONE
+FAKE
+
+run_fake_remove() {	# the generated script, against this case's tree
+	require_fake_root
+	local out=${WORK}/out rc=0
+	env A100_ROOT="${ROOT}" A100_DMESG_FILE="${DMESG_FILE}" A100_KERNEL_RELEASE="${KVER}" \
+		RUN_LOG="${ROOT}/var/log/own-run" LIB="${LIB}" PATH="${BIN}:${ORIG_PATH}" \
+		bash "${FAKE_REMOVE}" >"${out}" 2>&1 || rc=$?
+	CLI_RC=${rc}
+	CLI_OUT=$(cat "${out}")
+	return 0
+}
+
+a100_token_count_in() {	# <file>: every a100_unlock.* token in it
+	local n
+	n=$(grep -o -E 'a100_unlock\.[^ "	]*' "$1" 2>/dev/null | wc -l | tr -d '[:space:]') || n=0
+	printf '%s\n' "${n:-0}"
+}
+
+test_boot_strip_from_a_remove_like_script() {
+	begin "remove.sh 那样 source 库：a100_boot_strip 剥离并重新生成，且没接管它的 run()"
+	new_root
+	cli set --fma on --ecc force --target 0000:41:00.0
+	case_pass || return
+	cli apply --yes
+	case_pass || return
+	if [ "$(a100_token_count_in "${ROOT}/etc/default/grub")" = 0 ]; then
+		fail "the fixture wrote no token to strip"
+		return
+	fi
+	expect_contains "$(cat "${ROOT}/boot/grub/grub.cfg")" "a100_unlock.fma=1" "the generated file carries it too" || return
+
+	local backups_before runs_before
+	backups_before=$(find "${ROOT}/var/backups/a100-unlock" -type f | wc -l | tr -d '[:space:]')
+	runs_before=$(wc -l <"${ROOT}/var/log/update-grub" | tr -d '[:space:]')
+
+	run_fake_remove
+	if [ "${CLI_RC}" != 0 ]; then
+		fail "the remove-like script exited ${CLI_RC} (an exit from the library would abort an uninstall):
+--- output ---
+${CLI_OUT}
+------------"
+		return
+	fi
+	# Its own four names survived the source.
+	expect_contains "${CLI_OUT}" "REMOVE-STEP: stripping" "its own step() is still the one that runs" || return
+	expect_contains "${CLI_OUT}" "+ a100_boot_strip" "it was called through its own run()" || return
+	expect_contains "${CLI_OUT}" "REMOVE-DONE" "the script got past the strip instead of being exited" || return
+	if [ ! -f "${ROOT}/var/log/own-run" ]; then
+		fail "its run() never ran, so the library must have replaced it"
+	elif ! grep -q '^own-run a100_boot_strip$' "${ROOT}/var/log/own-run"; then
+		fail "a100_boot_strip did not go through its run()"
+	fi
+	# The removal itself, in both variables, with the operator's words untouched.
+	local grub
+	grub=$(cat "${ROOT}/etc/default/grub")
+	expect_eq "$(a100_token_count_in "${ROOT}/etc/default/grub")" "0" "no a100 token left in ${ROOT}/etc/default/grub" || return
+	expect_contains "${grub}" 'GRUB_CMDLINE_LINUX="quiet pcie_aspm=off pci=noaer"' \
+		"the operator's parameters, unchanged and in order" || return
+	expect_contains "${grub}" 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"' \
+		"the DEFAULT line is intact" || return
+	expect_eq "$(a100_token_count_in "${ROOT}/boot/grub/grub.cfg")" "0" "the regenerated file carries none of ours" || return
+	expect_contains "${CLI_OUT}" "剥离" "it says what it removed" || return
+	expect_contains "${CLI_OUT}" "备份在" "and where the safety copy went" || return
+	if [ "${runs_before}" != 1 ] || [ "$(wc -l <"${ROOT}/var/log/update-grub" | tr -d '[:space:]')" != "2" ]; then
+		fail "update-grub should have run once for apply and once for the strip, got $(wc -l <"${ROOT}/var/log/update-grub")"
+	fi
+	local now_backups
+	now_backups=$(find "${ROOT}/var/backups/a100-unlock" -type f | wc -l | tr -d '[:space:]')
+	if [ "${now_backups}" -le "${backups_before}" ]; then
+		fail "the strip took no backup of the file it rewrote"
+	fi
+
+	# Nothing of ours in the file any more: the same call must be a no-op - no
+	# rewrite, no regeneration, no extra backup.
+	run_fake_remove
+	case_pass || return
+	expect_not_contains "${CLI_OUT}" "剥离" "nothing to strip, so nothing said about stripping" || return
+	expect_eq "$(wc -l <"${ROOT}/var/log/update-grub" | tr -d '[:space:]')" "2" \
+		"update-grub was not run again for nothing" || return
+	expect_eq "$(find "${ROOT}/var/backups/a100-unlock" -type f | wc -l | tr -d '[:space:]')" "${now_backups}" \
+		"no backup taken for nothing" || return
+	ok
+	end_case
+}
+
+main() {
+	local start=${SECONDS}
+	while [ $# -gt 0 ]; do
+		case $1 in
+		-k) KEEP=1; shift ;;
+		*)
+			printf 'test: unknown option: %s\n' "$1" >&2
+			exit 1
+			;;
+		esac
+		done
+	printf '%s\n' "a100-config tests"
+	printf '  CLI      %s\n' "${CLI}"
+	printf '  scratch  %s\n' "${WORK}"
+	printf '  bash     %s\n' "${BASH_VERSION}"
+
+	run_test test_preset_writes_config
+	run_test test_dry_run_writes_nothing
+	run_test test_apply_preserves_user_parameters
+	run_test test_apply_is_idempotent
+	run_test test_apply_strips_foreign_tokens
+	run_test test_apply_refuses_without_backend
+	run_test test_apply_refuses_other_backends
+	run_test test_apply_needs_a_terminal_or_yes
+	run_test test_rejects_bad_values
+	run_test test_targets_detect_writes_full_bdfs
+	run_test test_status_shows_reboot_pending
+	run_test test_runtime_knobs_write_sysfs
+	run_test test_unset_accepts_both_spellings
+	run_test test_readback_failure_restores_backup
+	run_test test_generated_file_extra_token_only_warns
+	run_test test_verify_and_doctor
+	run_test test_dry_run_blocks_every_mutation
+	run_test test_unprovisioned_machine_still_answers
+	run_test test_boot_strip_from_a_remove_like_script
+
+	echo
+	printf '%d passed, %d failed (%ds)\n' "${PASSED}" "${FAILED}" $(( SECONDS - start ))
+	if [ "${KEEP}" = "1" ]; then
+		printf 'scratch trees kept under %s\n' "${WORK}"
+	fi
+	if [ "${FAILED}" != 0 ]; then
+		exit 1
+	fi
+	# Every case that reached ok() counted; a case that died early counted nothing.
+	if [ "${PASSED}" -lt 19 ]; then
+		printf 'test: only %d cases passed, which is fewer than this file has\n' "${PASSED}" >&2
+		exit 1
+	fi
+}
+
+main "$@"

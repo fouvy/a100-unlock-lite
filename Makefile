@@ -11,6 +11,7 @@
 #   install-firmware   stage the extracted firmware and the NVIDIA license
 #   install-initramfs  stage the modprobe.d and initramfs-generator drop-ins
 #   install-licenses   stage licenses/ under /usr/share/licenses
+#   install-config     stage the a100-config CLI and its shared shell library
 #   dist               source tarball in build/dist
 #
 # Everything under install-* honours DESTDIR, so a package build can stage the
@@ -33,6 +34,11 @@ DKMSDIR        ?= /usr/src/$(PKG)-$(VERSION)
 FWDIR          ?= /usr/lib/firmware/$(PKG)/$(NV)
 LICENSEDIR     ?= /usr/share/licenses/$(PKG)
 BOOTDIR        ?= packaging/boot
+# Source of the management CLI and the shell library it shares with the boot
+# hooks; PKGDIR is packaging/, the parent of BOOTDIR's own subdirectory.
+PKGDIR         ?= packaging
+CLI            ?= a100-config
+SHAREDIR       ?= /usr/share/$(PKG)
 
 # What dkms needs to find in /usr/src. Wildcards on purpose: kernel/a100_unlock
 # is being written in parallel, so the file set is still moving. The Kbuild
@@ -54,7 +60,7 @@ LICENSES       := licenses/GPL-2.0.txt licenses/NVIDIA-MIT.txt licenses/CMP40HX-
 TARBALL        := $(abspath $(DISTDIR))/$(PKG)-$(VERSION).tar.xz
 
 .PHONY: all module clean inputs firmware install-dkms install-firmware \
-        install-initramfs install-licenses dist check-kbuild check-dkms-version
+        install-initramfs install-licenses install-config dist check-kbuild check-dkms-version
 
 all: module
 
@@ -136,6 +142,13 @@ install-initramfs:
 
 install-licenses:
 	install -Dm644 -t $(DESTDIR)$(LICENSEDIR) $(LICENSES) licenses/README.md
+
+# The operator-facing CLI and the shell library it (and, for the boot command
+# line, remove.sh) sources. Staged with the rest of the plain file copies, so a
+# machine can be armed from the source tree without a distro package in the way.
+install-config:
+	install -Dm755 -t $(DESTDIR)/usr/sbin $(PKGDIR)/$(CLI)
+	install -Dm644 -t $(DESTDIR)$(SHAREDIR)/lib $(PKGDIR)/lib/a100-common.sh
 
 # Source-only tarball, no build artifacts and no NVIDIA inputs inside. Built
 # from the working tree rather than git archive, so it also works before the

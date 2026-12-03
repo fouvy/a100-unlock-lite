@@ -5,13 +5,19 @@
 #
 #   1. drop the dkms registration and the staged source tree under /usr/src
 #   2. remove the modprobe.d and initramfs-generator drop-ins
-#   3. remove the firmware and the license directory (unless --keep-firmware)
-#   4. run depmod again so the module index forgets a100_unlock
-#   5. rebuild the initramfs images that still carry the module and its blobs
+#   3. strip every a100_unlock.* parameter out of /etc/default/grub and
+#      regenerate the boot configuration -- through the CLI's shared library,
+#      so it runs while that library is still installed
+#   4. remove the a100-config CLI, its shared library and
+#      /etc/default/a100-unlock (unless --keep-config)
+#   5. remove the firmware and the license directory (unless --keep-firmware)
+#   6. run depmod again so the module index forgets a100_unlock
+#   7. rebuild the initramfs images that still carry the module and its blobs
 #
-# The mirror image of install.sh: it never touches the bootloader or the kernel
-# command line, never loads or unloads a driver, and never deletes the NVIDIA
-# input cache, so a reinstall costs no download.
+# The mirror image of install.sh, with one exception: it does write the boot
+# configuration, but only to drop the parameters pointing at the module this
+# script is deleting (step 3). Otherwise it never loads or unloads a driver and
+# never deletes the NVIDIA input cache, so a reinstall costs no download.
 #
 # The unlock itself is not undone here. The register overrides live in an AON
 # power island, so a warm reboot may keep them and a real rollback needs a cold
@@ -22,7 +28,10 @@
 #     --keep-firmware   leave /usr/lib/firmware/a100-unlock and the license
 #                       directory alone (firmware installed by other means, or
 #                       kept because a reinstall follows right away)
-#     --no-initramfs    skip step 5; rebuild the images yourself
+#     --keep-config     leave /etc/default/a100-unlock alone: the settings file
+#                       the a100-config CLI writes, kept when a reinstall or a
+#                       look at what was armed follows
+#     --no-initramfs    skip step 7; rebuild the images yourself
 #     --dry-run         print what would run, change nothing
 #     -y, --yes         do not ask before removing
 #     -h, --help        this text
@@ -39,8 +48,13 @@ PKG=a100-unlock
 MODULE=a100_unlock
 FWROOT=/usr/lib/firmware/${PKG}
 LICENSEDIR=/usr/share/licenses/${PKG}
+CLI=a100-config				# the management CLI install.sh's install-config staged
+SHAREDIR=/usr/share/${PKG}
+A100_COMMON=${SHAREDIR}/lib/a100-common.sh
+SYSCONFIG=/etc/default/${PKG}
 
 KEEP_FIRMWARE=0
+KEEP_CONFIG=0
 WITH_INITRAMFS=1
 DRY_RUN=0
 ASSUME_YES=0
@@ -62,11 +76,12 @@ run() {
 
 # Prints the header comment above: line 3 through the last "#" before
 # `set -euo pipefail`. Change the range together with that block.
-usage() { sed -n '3,31p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
 	case $1 in
 	--keep-firmware) KEEP_FIRMWARE=1; shift ;;
+	--keep-config)   KEEP_CONFIG=1; shift ;;
 	--no-initramfs)  WITH_INITRAMFS=0; shift ;;
 	--dry-run)       DRY_RUN=1; shift ;;
 	-y|--yes)        ASSUME_YES=1; shift ;;
@@ -109,10 +124,11 @@ fi
 [ -n "${VERSION}" ] || die "cannot tell which ${PKG} version is installed; run this from the source tree"
 DKMSDIR=/usr/src/${PKG}-${VERSION}
 
-# Everything install.sh staged outside the dkms tree. The first of each pair is
-# the name `make install-initramfs` uses today, the second the name an earlier
-# layout used; both go, so a rollback leaves nothing behind from either. Keep
-# this list in step with the install-initramfs target of the Makefile.
+# What `make install-initramfs` staged, plus the older name each drop-in used to
+# have. The first of each pair is the name the target uses today, the second the
+# name an earlier layout used; both go, so a rollback leaves nothing behind from
+# either. The files `make install-config` staged are listed separately below, as
+# CLI_FILES. Keep this list in step with the install-initramfs target.
 DROPINS=(
 	/etc/modprobe.d/${PKG}.conf
 	/usr/lib/modprobe.d/${PKG}.conf
@@ -123,11 +139,23 @@ DROPINS=(
 	/etc/mkinitcpio.conf.d/zz-${PKG}.conf
 )
 
+# What `make install-config` staged. These are listed apart from DROPINS because
+# they go in their own step below, not in step 2: cleaning the kernel command
+# line sources a100-common.sh out of ${SHAREDIR}/lib, so it has to happen first.
+CLI_FILES=(
+	/usr/sbin/${CLI}
+	${A100_COMMON}
+)
+
 kept="removed"
 [ "${KEEP_FIRMWARE}" -eq 1 ] && kept="kept (--keep-firmware)"
+keptconfig="removed"
+[ "${KEEP_CONFIG}" -eq 1 ] && keptconfig="kept (--keep-config)"
 echo "${PKG} ${VERSION} firmware-source ${NV_VERSION} kernel $(uname -r)"
 echo "  dkms tree    ${DKMSDIR}"
 echo "  drop-ins     ${#DROPINS[@]} boot files"
+echo "  cli          /usr/sbin/${CLI} and ${SHAREDIR}/lib"
+echo "  config       ${SYSCONFIG}               -> ${keptconfig}"
 echo "  firmware     ${FWROOT}/${NV_VERSION}  -> ${kept}"
 echo "  licenses     ${LICENSEDIR}            -> ${kept}"
 if lsmod 2>/dev/null | grep -q "^${MODULE} "; then
@@ -212,7 +240,86 @@ for dropin in "${DROPINS[@]}"; do
 	run rm -f "${dropin}"
 done
 
-# ------------------------------------------------------------------ 3. firmware
+# ------------------------------------------------------ 3. boot command line
+# The a100_unlock.* parameters on the kernel command line configured a module
+# that is gone by the end of this script: left in place they point the kernel at
+# files that no longer exist. Stripping them and regenerating the boot
+# configuration is a100_boot_strip's job, taken from the library install.sh
+# staged next to the CLI -- which is why this step runs before the one that
+# deletes that library. When the library is not there (the machine was installed
+# by an older install.sh), this degrades to a warning and the rollback carries
+# on: a stale kernel parameter is untidy, but a removal aborted half way through
+# is worse.
+step "Stripping the ${MODULE}.* parameters from the kernel command line"
+# The library was written for the CLI, which it must not be made to impersonate:
+# its messages are prefixed with ${A100_CLI} (default "a100-config") and every
+# path it touches hangs off ${A100_ROOT}. Both are settled before the source so
+# a warning coming out of a100_boot_strip says "a100-unlock/remove", and so an
+# injected A100_ROOT -- a test tree, or a mounted image being staged -- keeps
+# working: a100_boot_strip rewrites ${A100_GRUB_FILE}, so the checks below read
+# that same file instead of the literal /etc/default/grub. DRY_RUN needs no
+# handling: the library's own a100_run honours the same ${DRY_RUN} this script's
+# run() does, so --dry-run stops both layers.
+# shellcheck disable=SC2034  # read by a100-common.sh, not by this script
+A100_CLI="${PKG}/remove"
+A100_ROOT=${A100_ROOT:-}
+a100_common_ready() {
+	[ -f "${A100_COMMON}" ] || return 1
+	# A parse error inside a sourced file does not merely fail the source, it
+	# takes the shell down with it, so a library left corrupt by an interrupted
+	# install would abort the rollback here. Probing in a subshell keeps the
+	# damage inside that subshell and costs only the warning below.
+	# shellcheck disable=SC1090
+	( . "${A100_COMMON}" >/dev/null 2>&1 && type a100_boot_strip >/dev/null 2>&1 ) || return 1
+	# Verified above, so this defines a100_boot_strip in this shell for run().
+	# shellcheck disable=SC1090
+	. "${A100_COMMON}" >/dev/null 2>&1 || return 1
+}
+if ! a100_common_ready; then
+	warn "${A100_COMMON} is not installed, so the ${MODULE}.* parameters cannot be stripped automatically: delete every token that starts with ${MODULE}. from /etc/default/grub by hand, then run update-grub (Debian/Ubuntu) or grub2-mkconfig -o /boot/grub2/grub.cfg (Fedora/RHEL)"
+else
+	grub_file="${A100_GRUB_FILE:-/etc/default/grub}"
+	if [ ! -f "${grub_file}" ]; then
+		echo "    no ${grub_file} on this machine, so nothing to strip from it; if the parameters live in another backend (systemd-boot's entries, for instance), delete every ${MODULE}.* token there by hand"
+	elif grep -q "${MODULE}\." "${grub_file}"; then
+		echo "    removing every ${MODULE}.* token from ${grub_file}, then regenerating the boot configuration"
+		# Through run(), so --dry-run only prints the intent and the library is
+		# never entered. a100_boot_strip asks nothing of its own -- the operator
+		# confirmed the removal above -- never exits the shell on a failure path,
+		# and returns 0 without touching the bootloader when it holds no token of
+		# ours, which is why an unchanged /etc/default/grub costs no regeneration.
+		if run a100_boot_strip; then
+			:
+		else
+			warn "a100_boot_strip did not finish, so the ${MODULE}.* parameters are still in ${grub_file}: delete them by hand and regenerate the boot configuration yourself"
+		fi
+	else
+		echo "    no ${MODULE}.* parameters in ${grub_file}; the boot configuration stays as it is"
+	fi
+fi
+
+# -------------------------------------------------------- 4. management CLI
+# The CLI is what wrote most of what step 3 just cleaned up, so it goes after
+# that step rather than with the drop-ins above.
+step "Removing the ${CLI} CLI and its shared library"
+for cli_file in "${CLI_FILES[@]}"; do
+	[ -e "${cli_file}" ] || continue
+	run rm -f "${cli_file}"
+done
+if [ "${KEEP_CONFIG}" -eq 1 ]; then
+	echo "    skipped with --keep-config: ${SYSCONFIG} stays as it is"
+else
+	run rm -f "${SYSCONFIG}"
+fi
+# Only the directories this project owns, and only once empty: rmdir, never
+# rm -rf, so a ${SHAREDIR} somebody else has also written into keeps its files.
+run rmdir --ignore-fail-on-non-empty "${SHAREDIR}/lib" 2>/dev/null || true
+run rmdir --ignore-fail-on-non-empty "${SHAREDIR}" 2>/dev/null || true
+if [ "${DRY_RUN}" -ne 1 ] && [ -d "${SHAREDIR}" ]; then
+	echo "    ${SHAREDIR} still holds files this project did not install; left in place"
+fi
+
+# ------------------------------------------------------------------ 5. firmware
 step "Removing the firmware and the licenses"
 if [ "${KEEP_FIRMWARE}" -eq 1 ]; then
 	echo "    skipped with --keep-firmware: ${FWROOT} and ${LICENSEDIR} stay as they are"
@@ -234,11 +341,11 @@ else
 	run rm -rf "${LICENSEDIR}"
 fi
 
-# ------------------------------------------------------------------- 4. depmod
+# ------------------------------------------------------------------- 6. depmod
 step "Refreshing the module dependencies"
 run depmod -a
 
-# ------------------------------------------------------------- 5. initramfs work
+# ------------------------------------------------------------- 7. initramfs work
 # rebuild_initramfs reports how it went rather than swallowing the result, so a
 # failed rebuild can never masquerade as a clean rollback:
 #   0  the images were rebuilt (or, under --dry-run, would have been)
@@ -280,18 +387,28 @@ if [ "${WITH_INITRAMFS}" -eq 1 ]; then
 	rebuild_initramfs || REBUILD_STATUS=$?
 fi
 
-# ---------------------------------------------------------------- 6. next steps
+# ---------------------------------------------------------------- 8. next steps
 step "Done. What a rollback does not reach"
 cat <<EOF
   Gone: the dkms registration, ${DKMSDIR}, the ${#DROPINS[@]} boot drop-ins,
   $( [ "${KEEP_FIRMWARE}" -eq 1 ] \
 	&& echo "the firmware under ${FWROOT} and ${LICENSEDIR} were kept" \
 	|| echo "the firmware under ${FWROOT} and ${LICENSEDIR}" ).
+  The CLI's own files, staged by make install-config and written by the CLI:
+        ${CLI_FILES[0]}
+        ${CLI_FILES[1]}
+        ${SYSCONFIG}                 -> ${keptconfig}
+  ${SHAREDIR} and its lib/ directory were removed only because they had gone
+  empty: rmdir, never rm -rf, so anything another project left there stays.
 
   Still there, deliberately:
-    1. the kernel command line. a100_unlock.targets= and iommu=pt are yours to
-       keep or drop; with the module gone an a100_unlock. parameter is simply
-       ignored at boot.
+    1. iommu=pt, if you put it on the kernel command line: it was never this
+       project's parameter to remove, and step 3 left it alone. The
+       a100_unlock.* tokens themselves came out of /etc/default/grub and the
+       boot configuration was regenerated. Where that file does not exist, or
+       where the CLI's library was missing, the message above names what to
+       clear by hand. With the module gone such a parameter is only ever
+       ignored at boot, so it is untidy rather than harmful.
     2. the NVIDIA input cache (~/.cache/a100-unlock/inputs, ~370 MB), so a
        reinstall costs no download. It is NVIDIA's package under NVIDIA's
        license; delete it when you are done with the project.

@@ -13,12 +13,19 @@
 
 | 功能 | 开关 | 条数 | 位置 |
 |------|------|------|------|
-| FP64 / 满速 SM clock | `fma` | 2 | `ampere_selectors[]` |
-| PCIe P2P | `p2p` | 8 | `p2p_privileged[]` |
-| SM-RECONFIG（TPC 使能覆盖） | `sm_reconfig` | 8 | `ga100_privileged[]`（表内一组） |
-| HBM/L2 ECC | `ecc` | 11 | `ga100_ecc_enable[]` |
+| FP64 / 满速 SM clock | `fma`（仅内核命令行，sysfs 只读） | 2 | `ampere_selectors[]` |
+| PCIe P2P | `p2p`（仅内核命令行，sysfs 只读） | 8 | `p2p_privileged[]` |
+| SM-RECONFIG（TPC 使能覆盖） | `sm_reconfig`（仅内核命令行，sysfs 只读） | 8 | `ga100_privileged[]`（表内一组） |
+| HBM/L2 ECC | `ecc`（仅内核命令行，sysfs 只读） | 11 | `ga100_ecc_enable[]` |
 | Privileged PLM + 交接 | 无条件 | 45 + 13 | `ga100_privileged[]` / `ga100_handover[]` |
-| 运行期内存时钟 | `a100_mclk_ndiv` 等 | — | host 侧直写，见 §5 |
+| 运行期内存时钟 | `a100_mclk_ndiv` 等（sysfs 可写） | — | host 侧直写，见 §5 |
+
+"仅内核命令行，sysfs 只读"= `module_param(..., 0444)`：这四个只在模块 init 时读一次，
+运行期 `echo` 进 `/sys/module/a100_unlock/parameters/` 会得到 `Permission denied`
+（改动前是 `0644`，能写进一个不会有人再读的值）。运行期那三个旋钮仍是 `0644`。
+
+**这些参数怎么下发到内核命令行，不由本模块负责**：文件、键名、`apply` 的备份与回读，
+全部见 [CONFIG.md](CONFIG.md)；本文只讲每个开关写了哪些寄存器。
 
 ---
 

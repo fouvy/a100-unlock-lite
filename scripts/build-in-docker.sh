@@ -10,6 +10,11 @@
 # to build/kmod/, so a run never leaves .o / .mod.c / .ko files next to the
 # module sources.
 #
+# build/kmod holds nothing but the output of the most recent run: it is cleared
+# first (see clean_out_dir), and the module shown by modinfo at the end is named
+# explicitly rather than guessed, so an artifact from an earlier run can never be
+# presented as the result of this one.
+#
 # Usage:
 #   scripts/build-in-docker.sh                 # build kernel/a100_unlock
 #   scripts/build-in-docker.sh self-test       # build a generated hello module
@@ -49,6 +54,62 @@ APT_LISTS_VOL=a100-unlock-apt-lists
 
 die() { printf 'build-in-docker: %s\n' "$*" >&2; exit 1; }
 
+# The single .ko this run is expected to produce. modinfo at the end is pointed
+# at this exact file instead of at whatever find happens to return first, so a
+# leftover module in build/kmod cannot be shown as this build's result.
+# The name comes from the module's own obj-m list, falling back to the directory
+# name when that list is empty or declares several targets.
+expected_ko() {
+	local names target
+	if [ "${MODE}" = self-test ]; then
+		printf 'hello_a100.ko\n'
+		return
+	fi
+	names=$(awk '
+		/\\$/ { sub(/\\$/, ""); line = line $0; next }
+		{ line = line $0 }
+		line ~ /^[[:space:]]*obj-m[[:space:]]*[-+:]?=/ {
+			n = split(line, t, /[ \t]+/)
+			for (i = 1; i <= n; i++)
+				if (t[i] ~ /\.o$/) { sub(/\.o$/, "", t[i]); print t[i] }
+		}
+		{ line = "" }
+	' "${ROOT}/${MODULE_DIR}/Kbuild" "${ROOT}/${MODULE_DIR}/Makefile" 2>/dev/null | sort -u)
+	if [ "$(printf '%s' "${names}" | awk 'END { print NR }')" = 1 ]; then
+		target=${names}
+	else
+		target=$(basename "${MODULE_DIR}")
+	fi
+	printf '%s.ko\n' "${target}"
+}
+
+# build/kmod is pure output: the container only ever copies the files below into
+# it, and the `clean` mode deletes the directory outright, so removing the
+# previous run's products is safe and makes the final listing and the modinfo
+# describe this build alone. (self-test drops a hello_a100.ko in here, which is
+# how a stale probe once ended up being reported as the module's parameters.)
+# Nothing outside build/kmod is touched: build/firmware is the extracted
+# firmware cache and build/artifacts the downloaded NVIDIA packages - both must
+# survive a rebuild.
+clean_out_dir() {
+	local stale="" f
+	# Named explicitly rather than printing the whole directory, so a surprising
+	# file left in build/kmod still shows up in the log instead of vanishing.
+	for f in "${OUT_DIR}"/*.ko; do
+		[ -e "${f}" ] || continue
+		stale="${stale} $(basename -- "${f}")"
+	done
+	find "${OUT_DIR}" -maxdepth 1 -type f \
+		\( -name '*.ko' -o -name '*.o' -o -name '*.mod' -o -name '*.mod.c' \
+		   -o -name 'modules.order' -o -name 'Module.symvers' -o -name 'Makefile' \) \
+		-delete 2>/dev/null || true
+	# Old kbuild bookkeeping directories, if any earlier run left one behind.
+	find "${OUT_DIR}" -mindepth 1 -maxdepth 1 -name '.tmp_versions' -exec rm -rf {} + 2>/dev/null || true
+	if [ -n "${stale}" ]; then
+		printf 'cleared previous artifacts from %s (was:%s)\n' "${OUT_DIR}" "${stale}"
+	fi
+}
+
 if [ "${MODE}" = clean ]; then
 	rm -rf "${OUT_DIR}"
 	printf 'removed %s\n' "${OUT_DIR}"
@@ -57,12 +118,16 @@ fi
 
 [ -d "${ROOT}/${MODULE_DIR}" ] || die "no such module directory: ${MODULE_DIR}"
 
+EXPECTED_KO=$(expected_ko)
+[ -n "${EXPECTED_KO}" ] || die "could not work out which .ko this build should produce"
+
 command -v docker >/dev/null 2>&1 || die "docker CLI not found in PATH"
 if ! docker info >/dev/null 2>&1; then
 	die "the docker daemon is not reachable. On macOS start the runtime first, e.g. 'open -a OrbStack', colima start, or podman machine start, then re-run."
 fi
 
 mkdir -p "${OUT_DIR}" "${LOG_DIR}"
+clean_out_dir
 
 # Everything below runs inside the container. The repo arrives read-only at
 # /src; /work is container-local scratch and /out is the host's build/kmod.
@@ -83,16 +148,31 @@ apt-get install -y --no-install-recommends \
 	perl ca-certificates file dwarves linux-headers-generic
 
 echo "== kernel headers =="
-KDIR=""
+# Picking a headers tree is a guess too, so say which ones were on offer: two
+# trees (a half-upgraded image) used to be resolved by glob order, which is
+# lexicographic, so -9 beat -58 and the module could end up with the vermagic of
+# the older kernel without any indication.
+buildable=()
 for candidate in /usr/src/linux-headers-*-generic; do
 	[ -f "${candidate}/Makefile" ] || continue
-	KDIR=${candidate}
+	buildable+=("${candidate}")
 done
-if [ -z "${KDIR}" ]; then
+case "${#buildable[@]}" in
+0)
 	ls -l /usr/src >&2 || true
 	echo "no buildable linux-headers-*-generic under /usr/src" >&2
 	exit 1
-fi
+	;;
+1)
+	KDIR=${buildable[0]}
+	;;
+*)
+	KDIR=$(printf '%s\n' "${buildable[@]}" | sort -V | tail -1)
+	printf 'note: %s kernel header trees are installed, using the highest:\n' "${#buildable[@]}" >&2
+	printf '  %s\n' "${buildable[@]}" >&2
+	printf '  -> %s\n' "${KDIR}" >&2
+	;;
+esac
 echo "KDIR=${KDIR}"
 # sed -n 1p rather than | head -1: under `set -o pipefail`, head exits after
 # one line and the writer dies of SIGPIPE, which the pipeline then reports as a
@@ -166,8 +246,32 @@ find /work -maxdepth 1 -type f \
 # The module's own Makefile also lives next to the sources; ship it so the
 # artifact directory can be inspected on its own.
 cp -a /work/Makefile /out/ 2>/dev/null || true
+
+# Check the exact artifact this build was supposed to produce. Taking "the first
+# .ko find returns" used to print an unrelated module whenever /out happened to
+# hold one, so a build looked successful while the parameters shown belonged to
+# something else. The directory is cleared by the host before the run, so
+# anything here came from this build: the expected module must be present, and
+# any other .ko is reported rather than silently picked.
+ko="/out/${AU_EXPECTED_KO}"
+if [ ! -f "${ko}" ]; then
+	echo "build did not produce ${AU_EXPECTED_KO}" >&2
+	echo "  expected: ${ko}" >&2
+	echo "  .ko files present in /out:" >&2
+	{ find /out -maxdepth 1 -name '*.ko' -printf '    %P\n' | sort; } >&2
+	exit 3
+fi
+other=$(find /out -maxdepth 1 -name '*.ko' ! -name "${AU_EXPECTED_KO}" -printf ' %P\n' || true)
+if [ -n "${other}" ]; then
+	echo "note: /out holds ${AU_EXPECTED_KO} and also:${other}" >&2
+fi
+
 find /out -maxdepth 1 -type f -printf '%-28p %8s bytes\n' | sort
-modinfo "$(find /out -maxdepth 1 -name '*.ko' | head -1)" || true
+echo "== modinfo ${AU_EXPECTED_KO} =="
+if ! modinfo "${ko}"; then
+	echo "modinfo failed on the built module: ${ko}" >&2
+	exit 4
+fi
 CONTAINER
 
 echo "== container: ${IMAGE} (${PLATFORM}) =="
@@ -180,6 +284,7 @@ docker_args=(
 	-v "${APT_LISTS_VOL}:/var/lib/apt/lists"
 	-e AU_MODE="${MODE}"
 	-e AU_MODULE_DIR="${MODULE_DIR}"
+	-e AU_EXPECTED_KO="${EXPECTED_KO}"
 )
 [ -z "${CPUS}" ] || docker_args+=(--cpus "${CPUS}")
 
@@ -192,4 +297,8 @@ if [ "${status}" -ne 0 ]; then
 	exit "${status}"
 fi
 
-printf '\nbuild-in-docker: OK. Artifacts in %s, log %s\n' "${OUT_DIR}" "${LOG_FILE}"
+# The container checked this file; check it again where the user will look at it,
+# so a successful run always ends pointing at a real artifact.
+[ -f "${OUT_DIR}/${EXPECTED_KO}" ] || die "the container reported success but ${OUT_DIR}/${EXPECTED_KO} is missing"
+
+printf '\nbuild-in-docker: OK. %s (modinfo shown above), log %s\n' "${OUT_DIR}/${EXPECTED_KO}" "${LOG_FILE}"

@@ -1,4 +1,7 @@
 > 事实来源：源码 + 一轮真机实测（2026-12-03，见下方"实测记录"）。未验证项已注明。
+> **本批新增的宿主侧配置 CLI（§11）与它牵动的改动（sysfs 权限、`install.sh` 第 5 步、
+> `remove.sh` 的引导器剥离、`build-in-docker.sh` 的产物清理）尚未在目标机上跑过**
+> ——那一轮实测用的是加装 CLI 之前的安装流程；§11 只有源码与 19 个离线测试作为依据。
 
 # VALIDATION — 分阶段验收清单
 
@@ -86,9 +89,19 @@
 ### 1a. 编译验证（开发机，无需显卡）
 
 - [ ] `./scripts/build-in-docker.sh` 成功，产出 `build/kmod/a100_unlock.ko`
-- [ ] `modinfo build/kmod/a100_unlock.ko` 列出 7 个参数
-      （`targets`、`fma`、`sm_reconfig`、`ecc`、`p2p`、`a100_mclk_ndiv`、`a100_hbm_idle_ms`、`a100_hbm_idle_ndiv`）
-      且 `firmware=` 含上述 4 个 blob
+      （每次构建前 `build/kmod/` 会被清空，结尾的 `modinfo` 精确指向本次产物，
+      产物缺失 `exit 3`、`modinfo` 读不动它 `exit 4`——看不到上一次构建的 `.ko`
+      冒充这次的结果）
+- [ ] `modinfo -p build/kmod/a100_unlock.ko | grep -c '^parm:'` 输出 **8**，且八个名字是
+      `targets`、`fma`、`sm_reconfig`、`ecc`、`p2p`、`a100_mclk_ndiv`、`a100_hbm_idle_ms`、
+      `a100_hbm_idle_ndiv`——少一个或多一个，说明模块和文档/CLI 不是同一版
+      - `modinfo -p` 每行只有 `parm:<name>:<type>`，**它不暴露权限位**，所以在这台开发机上
+        用 `modinfo` 是核不出"哪些只读"的。权限要到真机上、模块加载之后看：
+        `ls -l /sys/module/a100_unlock/parameters/` 应是 **5 个 `-r--r--r--`**
+        （`targets`、`fma`、`sm_reconfig`、`ecc`、`p2p`——冷启动参数，故意不给运行期写入）
+        加 **3 个 `-rw-r--r--`**（`a100_mclk_ndiv`、`a100_hbm_idle_ms`、`a100_hbm_idle_ndiv`）。
+        那五个里出现 `rw-`，就是模块和文档/CLI 不同版（见 §11、RISKS R19）
+- [ ] 且 `firmware=` 含上述 4 个 blob
 
 **通过判据**：产物存在、无编译警告级别的异常、参数与固件清单齐全。
 **失败时看哪里**：`make check-kbuild` / `make check-dkms-version` 的报错；dkms 构建日志
@@ -96,7 +109,9 @@
 
 ### 1b. 真机安装
 
-- [ ] `sudo ./packaging/install.sh --dry-run` 输出的六步动作符合预期
+- [ ] `sudo ./packaging/install.sh --dry-run` 输出的**七步**动作符合预期（编译 → dkms 源码树 →
+      固件 → modprobe/initramfs drop-in → **安装 `a100-config` CLI**（见 §11）→ 重建 initramfs →
+      收尾提示）
 - [ ] `sudo ./packaging/install.sh` 成功
 - [ ] **装完立刻确认文件真的在**：
       `ls -l /lib/modules/$(uname -r)/updates/dkms/ | grep a100_unlock`
@@ -104,6 +119,10 @@
       **不算证据**：记录可以和文件系统脱节，之后每一步都不会报错（R16b）
 - [ ] `lsinitramfs /boot/initrd.img-$(uname -r) | grep a100_unlock`
       → 必须能看到 `.../updates/dkms/a100_unlock.ko`（R16a）
+- [ ] 管理 CLI 与共享库在位，且版本一致：
+      `ls -l /usr/sbin/a100-config /usr/share/a100-unlock/lib/a100-common.sh`
+      → 两个文件都存在；`a100-config doctor` 现在就该能跑（它只读，不需要 root）。
+        缺其中一个，第 5 步没跑或跑了一半（见 §11）
 - [ ] 重启后 `lsmod | grep a100_unlock` 有输出，且**时间戳早于 nvidia**（softdep 生效）
 
 **通过判据**：模块在 initramfs 阶段就已加载；`dmesg` 出现 `a100_unlock: unlocked`。
@@ -274,18 +293,169 @@ governor **永久判 busy**、idle 永不生效（R11）。这时保持默认关
 
 ## 10. 回滚
 
-- [ ] `sudo ./packaging/remove.sh` 成功
+- [ ] `sudo ./packaging/remove.sh` 成功（先看 `--dry-run`，它是七步）
 - [ ] `/etc/modprobe.d/a100-unlock.conf` 已消失；重建 initramfs 后 `lsinitrd | grep a100_unlock` 为空
+- [ ] **引导器里的参数已被剥离**（第 3 步）：
+      `grep -n 'a100_unlock\.' /etc/default/grub` 为空，且
+      `grep -n 'a100_unlock\.' /boot/grub/grub.cfg` 也为空——生成物才算，只改源文件不算
+      （这一步走的是和 `a100-config apply` 同一套库函数：备份 → 原子写 → 重新生成 →
+      回读校验，校验不过就恢复备份）
+- [ ] **CLI 与共享库已删除**（第 4 步）：`/usr/sbin/a100-config` 和
+      `/usr/share/a100-unlock/lib/a100-common.sh` 都不在；空掉的目录用 `rmdir`
+      收尾而不是 `rm -rf`，所以里面还留着陌生文件时目录会被保留并告诉你
+- [ ] **配置文件按你的选择处理**：默认连 `/etc/default/a100-unlock` 一起删；
+      加了 `--keep-config` 则保留（打算重装、或想留下"当时到底开了什么"的记录时用这个）
+- [ ] 降级情形要认得：共享库缺失（你先手工删过 `/usr/share/a100-unlock/`）时，剥离那一步
+      **只警告、不中断卸载**，此时 token 一定还留在 `/etc/default/grub` 里，
+      按它打印的清单手工删除并手工重跑 `update-grub`；后端不是"`/etc/default/grub` +
+      `update-grub`"这一种时同样只警告不中断（RISKS R17）
 - [ ] 重启后 `lsmod | grep a100_unlock` 为空，nvidia 正常加载、机器正常可用
 - [ ] 回到"未解锁"状态后，工作负载仍能正常跑（说明系统不依赖解锁）
 
-**通过判据**：模块不再加载、initramfs 干净、机器完全正常。
+**通过判据**：模块不再加载、initramfs 干净、`/etc/default/grub` 与生成物里都没有
+`a100_unlock.*`、机器完全正常。
 **失败时看哪里**：
 `rmmod` 报 in use 且 `resources retained=… quiesced=0` → 上次事务留下未静默的固件，
 **不要**强删，直接冷关机后再执行回滚（R9/R8）；
 initramfs 里仍有模块 → 对应发行版的 drop-in 未被 remove.sh 清掉，或忘了重建 initramfs（R16）；
-本模块不改 VBIOS、不改熔丝、不改 bootloader，所以**断电就是最终退路**：寄存器状态随
-掉电清掉，卡回到未解锁状态，不需要刷回任何东西。
+`/etc/default/grub` 里还剩 `a100_unlock.*` → 剥离那一步被跳过了（库缺失或后端不认识），
+手工删掉这些 token 再跑一次 `update-grub`，然后 `grep` 生成物确认。
+
+本模块不改 VBIOS、不改熔丝，也不自带改 bootloader 的行为，所以**断电就是最终退路**：
+寄存器状态随掉电清掉，卡回到未解锁状态，不需要刷回任何东西。
+**唯一的例外是宿主侧**：`a100-config apply` 会写 `/etc/default/grub` 并跑 `update-grub`，
+`remove.sh` 第 3 步也会（为了剥离已删模块的参数）。这两处动的都是发行版自己的引导配置，
+不碰 VBIOS/熔丝，回滚它靠的是 `/var/backups/a100-unlock/` 里的备份而不是断电，
+详见 §11 与 [RISKS.md R17](RISKS.md)。
+
+---
+
+## 11. 配置 CLI 的验证
+
+> **状态：已实现并通过 19 个离线测试，尚未在目标机验证。**
+> 目标机（Debian 13 / 6.12.118 / 驱动 615.71.09）上跑过的是加装 CLI 之前的安装流程。
+> 下面这一节写的是"应该看到什么"，那 19 个 case 跑在 `A100_ROOT` 假根目录里，
+> `update-grub` 与 `lspci` 都是桩——所以真机第一次跑之前，把这一节按**待验证**对待，
+> 尤其是所有涉及真实 `update-grub`、真实 `/boot/grub/grub.cfg` 生成物、
+> 真实 sysfs 权限和交互式提问本身的行为。
+> 命令语义、键表与误用后果在 [CONFIG.md](CONFIG.md)；这一节只讲验收。
+
+### 11a. 装机后先跑 doctor（只读，不需要 root）
+
+- [ ] `sudo a100-config doctor` 全绿，至少这几行必须是"通过"而不是警告：
+      - `引导器后端：/etc/default/grub + update-grub` —— 这是 `apply` 敢不敢干活的前提；
+        打成 `引导器后端不可用，apply 会拒绝执行：` 并列出探测到什么（`grub2-mkconfig` /
+        systemd-boot 条目 / 缺 `update-grub`）时，`apply` 一定拒绝（RISKS R17）
+      - `已安装 CLI: /usr/sbin/a100-config` 与 `已安装共享库: /usr/share/a100-unlock/lib/a100-common.sh`
+        —— 少一个就是 `install.sh` 第 5 步没跑完
+      - `版本 …（内嵌 …）` + `dkms 源码树在位` + `dkms.conf 认得 a100-unlock`
+        —— 三行连起来是"脚本、暂存源码、已装模块同一版"。任一行报"脚本和已安装模块不是
+        同一版"就停下，先解决版本错配
+       - `日志里没有 unknown parameter 之类的抱怨` —— 模块不认识的 `a100_unlock.*`
+         参数会被内核**静默忽略**，这行日志是唯一证据；出现 `unknown parameter`（`r_fail`）
+         通常是参数名和模块版本不匹配，去核对 `/usr/src/a100-unlock-*/main.c` 的 `module_param`
+ - [ ] `a100_unlock 已加载`。注意 doctor 对"未加载"只给**警告**，
+       是 `verify` 在"配置要求解锁而模块没加载"时判**失败**（指向 R16）——别因为 doctor
+       全绿就以为模块起来了
+ - [ ] 允许出现的合理警告只有这几类：`/etc/modprobe.d/a100-unlock.conf` 里有生效的
+       `options` 行（两条通道会叠加，见 CONFIG.md §5）、模块尚未加载时"没有 sysfs 参数目录"、
+       以及读不到内核日志时那条"无法检查参数名是否被模块接受"
+
+**通过判据**：无 `失败` 项；结尾是 `doctor 通过`（可以带警告）。
+**失败时看哪里**：结尾那行 `a100-config: doctor 发现 N 个问题（M 项警告）`；
+`a100-config version` 报的库路径不对 → 共享库没装或在别的位置。
+
+### 11b. `status` 的四列怎么读
+
+`sudo a100-config status` 每个键一行，四列分别是：
+
+| 列 | 来源 | 读法 |
+|---|---|---|
+| `配置值` | `/etc/default/a100-unlock` | 你的**意图**。`—(默认)` = 文件里没这个键，跟随模块默认 |
+| `本次启动` | `/proc/cmdline` | 这次开机**真正带上**的参数。`—` = 没带 |
+| `硬件/读回` | 模块自己的 sysfs 属性与 `dmesg` | 有回读点的东西。`—` = **这一项没有回读路径**，不是"读到空" |
+| `状态` | 三者比对 | `✓` / `✓ 默认` 一致；`⚠ 配置已改，未 apply`；`⚠ 已 apply，待重启`；`⚠ 本次启动带参数，配置里没有` |
+
+- [ ] `—` 的含义先确认清楚：`sm_reconfig` 那一行的"硬件/读回"**永远是 `—`**，
+      因为 SM-RECONFIG 没有任何寄存器回读路径（见 FEATURES §4）。看到 `—` 不要当失败
+- [ ] `targets` 行的"本次启动"如果显示 `(modprobe) …`，说明值来自
+      `/etc/modprobe.d/a100-unlock.conf` 那条**另一条下发通道**，不是内核命令行
+- [ ] 刚 `set` 完（没 apply）时，被改的冷启动键应显示 `⚠ 配置已改，未 apply`
+- [ ] 刚 `apply` 完（没重启）时应显示 `⚠ 已 apply，待重启`
+- [ ] 冷启动键全部 `✓`、运行期键没有"运行期值与配置不一致"的警告，才算这一层过了
+
+`status` **只读不写**：它不会替你 apply，也不会替你写 sysfs。
+
+### 11c. `apply` 的双重确认（这是最关键的一条）
+
+`apply` 报告成功**不等于**这次启动带上了参数。两件事分开看，一个立刻可查、一个要重启后才变：
+
+- [ ] **apply 之后立刻**查生成物（不需要重启）：
+      `grep -n 'a100_unlock\.' /boot/grub/grub.cfg`
+      → 每个配置文件要求的参数都应在里面，值和 `a100-config status` 的"配置值"列一致。
+      `apply` 的回读校验核对的就是这个文件，所以这一条不通它根本不会报成功
+- [ ] **重启之后**查内核命令行：`cat /proc/cmdline`
+      → 同一个 `a100_unlock.*` 集合。**在重启前它是不会变的**，重启前看到旧值不是失败
+- [ ] 两条都通过，再跑 `sudo a100-config status`，那几行应全部 `✓`
+- [ ] 冷启动四个键（`fma`/`sm_reconfig`/`ecc`/`p2p`）改动后必须**完整断电**重启，
+      不能只 `reboot`（R10/R8）
+
+**通过判据**：`grub.cfg` 与 `/proc/cmdline` 两侧都读到期望参数，且 `status` 全 `✓`。
+**失败时看哪里**：
+`grub.cfg` 里没有 → `apply` 是否真的执行了（`--dry-run` 什么都不写）、
+`/etc/default/grub` 的 `GRUB_CMDLINE_LINUX` 是否被别的机制覆盖、
+`update-grub` 是否失败过（失败会自动恢复备份并重新生成，见下条）；
+生成物里出现**不属于本工具**的 `a100_unlock.*`（例如来自 `/etc/grub.d/40_custom`）→
+`apply` 只警告不回滚，那是别人的东西，得你自己决定留谁；
+`grub.cfg` 有、`/proc/cmdline` 没有 → 只是没重启，或者改的是 `GRUB_CMDLINE_LINUX_DEFAULT`
+之外的变量而引导器没吃进去。
+
+### 11d. `--dry-run` 应该看到什么
+
+- [ ] `sudo a100-config apply --dry-run`：打印后端判定、`GRUB_CMDLINE_LINUX` 的
+      before/after、新增与被剔除的 `a100_unlock.*` token，以及"将要执行"三条
+      （备份到 `/var/backups/a100-unlock/grub.<UTC 时间戳>`、原子写哪个文件、跑哪个命令），
+      最后一行是 `dry-run：没有写入任何文件，也没有执行 update-grub`
+- [ ] 且**真的什么都没发生**：备份目录不新增文件（对比 `ls /var/backups/a100-unlock/`）、
+      `sha256sum /etc/default/grub /boot/grub/grub.cfg` 前后一致、`status` 的判定不因它改变
+- [ ] `--dry-run` **不问**确认问题、不需要 `--yes`、不需要 tty
+- [ ] 已有 `set --dry-run` / `apply --dry-run` 之外没有别的写路径：`status`/`verify`/`doctor`
+      任何时候都不写文件
+
+### 11e. `sudo a100-config verify` 的通过判据
+
+开机后跑 `verify`，通过的条件是这些行**全部**为通过项、结尾 `verify 通过`
+（可以带警告但不能有失败项）：
+
+- `a100_unlock 已加载` —— 而不是只有 `dkms status` 说装过（R16b）
+- 模块文件在位：`a100_unlock.ko`（若只有 `.ko.xz` 会警告，见 R16a）
+- `dmesg: a100_unlock: unlocked × N`（配置要求解锁而日志里没有它 = 失败）
+- `事务步骤 pass=M/M` —— 分子分母相等才算通过；不相等就是有条寄存器写没命中
+- `配置与本次启动一致` —— 逐键比对 `/etc/default/a100-unlock` 与 `/proc/cmdline`；
+  冷启动键不一致 = 失败（"apply 了吗？重启了吗？"），运行期键不一致只是警告
+- `initramfs: <当前内核的镜像>` 且里面有 `a100_unlock.ko` —— 否则模块赶不上 nvidia 之前（R16）
+- 反向信号：日志里出现 `a100_unlock: unlock failed` 直接判失败；
+  出现 `runtime layer` 相关行会警告"mclk / hbm_idle 这些运行期开关是死的"
+
+### 11f. CLI 自身的测试怎么跑（不需要 root、不需要显卡）
+
+```sh
+docker run --rm -v "$PWD":/w -w /w bash:5 bash packaging/tests/test-a100-config.sh
+```
+
+- [ ] 结尾 `19 passed, 0 failed`。这 19 个 case 覆盖：preset 只写四个冷启动键、`--dry-run`
+      什么都不写、`apply` 保留用户自己的参数、幂等、剔除配置文件不再要求的 token、
+      无后端/多后端时拒绝、非 tty 且无 `--yes` 时拒绝、非法值写盘前被拒、`detect` 只写完整 BDF、
+      `status` 报"待重启"、运行期键立刻落 sysfs 并遵守 `--once`、回读不符时恢复备份、
+      外来 token 只警告、`verify`/`doctor` 给结论而不是命令转储
+- [ ] 想在开发机上直接看它做什么，用假根目录：
+      `A100_ROOT=/tmp/fakeroot packaging/a100-config apply --dry-run`
+
+**通过判据**：19/19 绿。
+**失败时看哪里**：测试里 `expect_*` 打印的期望值与实际值。
+注意这条命令**证明不了**真机行为：`update-grub` 和 `lspci` 是桩，
+sysfs 是假的，交互提问本身（stdin 用文件喂，永远不像 tty）没被覆盖。
+所以 11a–11e 不能在 CI 里被代替。
 
 ---
 
