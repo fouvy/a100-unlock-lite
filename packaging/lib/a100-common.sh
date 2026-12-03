@@ -694,7 +694,7 @@ status_field() {
 
 # The read-only BAR0 dump the runtime layer exposes, probe_show() in mclk.c:
 # lines of "<name> 0xoffset = 0xvalue[(unreadable)]".
-probe_value() {	# <entry name, e.g. top.ecc_ctrl>
+probe_value() {	# <entry name, e.g. top.ecc_ctrl> - the value alone
 	local name=$1 d value
 	[ -d "${A100_SYSFS_DIR:-}" ] || return 1
 	for d in "${A100_SYSFS_DIR:-}"/*/; do
@@ -703,7 +703,10 @@ probe_value() {	# <entry name, e.g. top.ecc_ctrl>
 		case ${value} in
 		'' | *unreadable*) return 1 ;;
 		esac
-		printf '%s (%s)\n' "${value}" "${d%/##*/}"
+		# The card's path used to be appended here. It cost the status table its
+		# alignment (the value column is 28 wide) and bought little: per-card
+		# detail is in /sys/kernel/a100_unlock/<bdf>/status.
+		printf '%s\n' "${value}"
 		return 0
 	done
 	return 1

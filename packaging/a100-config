@@ -713,10 +713,10 @@ cmd_status() {
 	fi
 
 	echo
-	printf '%-17s %-24s %-24s %-28s %s\n' "SWITCH" "CONFIG" "THIS BOOT" "HARDWARE" "STATE"
+	printf '%-17s %-24s %-24s %-28s %s\n' "SWITCH" "CONFIG" "THIS BOOT" "READBACK" "MATCH"
 	printf '%-17s %-24s %-24s %-28s %s\n' "----" "------" "--------" "--------" "----"
 
-	local key cfgv bootv grubv livev readback state pending_note=0
+	local key cfgv bootv grubv livev readback match pending_note=0
 	for key in "${A100_KEYS[@]}"; do
 		cfgv=$(cfg_get "${key}" || true)
 		if [ "${key}" = TARGETS ]; then
@@ -734,9 +734,9 @@ cmd_status() {
 
 		if a100_key_is_runtime "${key}"; then
 			livev=$(value_seen_in_module_param "${key}" || true)
-			state=$(status_state_runtime "${key}" "${cfgv}" "${livev}" "${bootv}")
+			match=$(status_match_runtime "${key}" "${cfgv}" "${livev}" "${bootv}")
 		else
-			state=$(status_state_cold "${key}" "${cfgv}" "${bootv}")
+			match=$(status_match_cold "${key}" "${cfgv}" "${bootv}")
 		fi
 
 		printf '%-17s %-24s %-24s %-28s %s\n' \
@@ -744,8 +744,8 @@ cmd_status() {
 			"$(dash_or "${cfgv}" '(default)')" \
 			"$(dash_or "${bootv}" '-')" \
 			"$(dash_or "${readback}" '-')" \
-			"${state}"
-		[[ ${state} == ⚠* ]] && pending_note=1
+			"${match}"
+		[[ ${match} == ⚠* ]] && pending_note=1
 	done
 
 	if [ "${pending_note}" = 1 ]; then
@@ -764,9 +764,10 @@ cmd_status() {
 	return 0
 }
 
-# The state column is the diff hint: three views of the same switch decide
-# whether a row is settled, waiting for a reboot, or not yet applied.
-status_state_cold() {
+# The match column is the diff hint: three views of the same switch (config,
+# this boot, hardware readback) decide whether a row is settled, waiting for a
+# reboot, or not yet applied.
+status_match_cold() {
 	local key=$1 cfgv=$2 bootv=$3
 	if [ -z "${cfgv}" ] && [ -z "${bootv}" ]; then
 		printf '✓ default\n'
@@ -789,7 +790,7 @@ status_state_cold() {
 	fi
 }
 
-status_state_runtime() {
+status_match_runtime() {
 	local key=$1 cfgv=$2 livev=$3
 	local want want_label
 

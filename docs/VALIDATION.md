@@ -366,37 +366,37 @@ initramfs 里仍有模块 → 对应发行版的 drop-in 未被 remove.sh 清掉
       - `版本 …（内嵌 …）` + `dkms 源码树在位` + `dkms.conf 认得 a100-unlock`
         —— 三行连起来是"脚本、暂存源码、已装模块同一版"。任一行报"脚本和已安装模块不是
         同一版"就停下，先解决版本错配
-       - `日志里没有 unknown parameter 之类的抱怨` —— 模块不认识的 `a100_unlock.*`
+       - `the log has no unknown-parameter complaints` —— 模块不认识的 `a100_unlock.*`
          参数会被内核**静默忽略**，这行日志是唯一证据；出现 `unknown parameter`（`r_fail`）
          通常是参数名和模块版本不匹配，去核对 `/usr/src/a100-unlock-*/main.c` 的 `module_param`
- - [ ] `a100_unlock 已加载`。注意 doctor 对"未加载"只给**警告**，
+ - [ ] `a100_unlock is loaded`。注意 doctor 对"未加载"只给**警告**，
        是 `verify` 在"配置要求解锁而模块没加载"时判**失败**（指向 R16）——别因为 doctor
        全绿就以为模块起来了
  - [ ] 允许出现的合理警告只有这几类：`/etc/modprobe.d/a100-unlock.conf` 里有生效的
        `options` 行（两条通道会叠加，见 CONFIG.md §5）、模块尚未加载时"没有 sysfs 参数目录"、
        以及读不到内核日志时那条"无法检查参数名是否被模块接受"
 
-**通过判据**：无 `失败` 项；结尾是 `doctor 通过`（可以带警告）。
+**通过判据**：无 `失败` 项；结尾是 `doctor passed`（可以带警告）。
 **失败时看哪里**：结尾那行 `a100-config: doctor 发现 N 个问题（M 项警告）`；
 `a100-config version` 报的库路径不对 → 共享库没装或在别的位置。
 
-### 11b. `status` 的四列怎么读
+### 11b. `status` 的列怎么读
 
-`sudo a100-config status` 每个键一行，四列分别是：
+`sudo a100-config status` 每个键一行，五列：第一列是开关名，后四列是数据。
 
 | 列 | 来源 | 读法 |
 |---|---|---|
-| `配置值` | `/etc/default/a100-unlock` | 你的**意图**。`—(默认)` = 文件里没这个键，跟随模块默认 |
-| `本次启动` | `/proc/cmdline` | 这次开机**真正带上**的参数。`—` = 没带 |
-| `硬件/读回` | 模块自己的 sysfs 属性与 `dmesg` | 有回读点的东西。`—` = **这一项没有回读路径**，不是"读到空" |
-| `状态` | 三者比对 | `✓` / `✓ 默认` 一致；`⚠ 配置已改，未 apply`；`⚠ 已 apply，待重启`；`⚠ 本次启动带参数，配置里没有` |
+| `CONFIG` | `/etc/default/a100-unlock` | 你的**意图**。`(default)` = 文件里没这个键，跟随模块默认 |
+| `THIS BOOT` | `/proc/cmdline` | 这次开机**真正带上**的参数。`-` = 没带 |
+| `READBACK` | 模块自己的 sysfs 属性与 `dmesg` | 有回读点的东西。`-` = **这一项没有回读路径**，不是"读到空" |
+| `MATCH` | 前三列比对 | `✓` / `✓ default` 一致；`⚠ config changed, not applied`；`⚠ applied, needs a reboot`；`⚠ in this boot, not in config` |
 
-- [ ] `—` 的含义先确认清楚：`sm_reconfig` 那一行的"硬件/读回"**永远是 `—`**，
-      因为 SM-RECONFIG 没有任何寄存器回读路径（见 FEATURES §4）。看到 `—` 不要当失败
-- [ ] `targets` 行的"本次启动"如果显示 `(modprobe) …`，说明值来自
+- [ ] `-` 的含义先确认清楚：`SM-RECONFIG` 那一行的 `READBACK` **永远是 `-`**，
+      因为 SM-RECONFIG 没有任何寄存器回读路径（见 FEATURES §4）。看到 `-` 不要当失败
+- [ ] `TARGETS` 行的 `THIS BOOT` 如果显示 `(modprobe) …`，说明值来自
       `/etc/modprobe.d/a100-unlock.conf` 那条**另一条下发通道**，不是内核命令行
-- [ ] 刚 `set` 完（没 apply）时，被改的冷启动键应显示 `⚠ 配置已改，未 apply`
-- [ ] 刚 `apply` 完（没重启）时应显示 `⚠ 已 apply，待重启`
+- [ ] 刚 `set` 完（没 apply）时，被改的冷启动键应显示 `⚠ config changed, not applied`
+- [ ] 刚 `apply` 完（没重启）时应显示 `⚠ applied, needs a reboot`
 - [ ] 冷启动键全部 `✓`、运行期键没有"运行期值与配置不一致"的警告，才算这一层过了
 
 `status` **只读不写**：它不会替你 apply，也不会替你写 sysfs。
@@ -407,7 +407,7 @@ initramfs 里仍有模块 → 对应发行版的 drop-in 未被 remove.sh 清掉
 
 - [ ] **apply 之后立刻**查生成物（不需要重启）：
       `grep -n 'a100_unlock\.' /boot/grub/grub.cfg`
-      → 每个配置文件要求的参数都应在里面，值和 `a100-config status` 的"配置值"列一致。
+      → 每个配置文件要求的参数都应在里面，值和 `a100-config status` 的 `CONFIG` 列一致。
       `apply` 的回读校验核对的就是这个文件，所以这一条不通它根本不会报成功
 - [ ] **重启之后**查内核命令行：`cat /proc/cmdline`
       → 同一个 `a100_unlock.*` 集合。**在重启前它是不会变的**，重启前看到旧值不是失败
@@ -439,14 +439,14 @@ initramfs 里仍有模块 → 对应发行版的 drop-in 未被 remove.sh 清掉
 
 ### 11e. `sudo a100-config verify` 的通过判据
 
-开机后跑 `verify`，通过的条件是这些行**全部**为通过项、结尾 `verify 通过`
+开机后跑 `verify`，通过的条件是这些行**全部**为通过项、结尾 `verify passed`
 （可以带警告但不能有失败项）：
 
-- `a100_unlock 已加载` —— 而不是只有 `dkms status` 说装过（R16b）
+- `a100_unlock is loaded` —— 而不是只有 `dkms status` 说装过（R16b）
 - 模块文件在位：`a100_unlock.ko`（若只有 `.ko.xz` 会警告，见 R16a）
 - `dmesg: a100_unlock: unlocked × N`（配置要求解锁而日志里没有它 = 失败）
 - `事务步骤 pass=M/M` —— 分子分母相等才算通过；不相等就是有条寄存器写没命中
-- `配置与本次启动一致` —— 逐键比对 `/etc/default/a100-unlock` 与 `/proc/cmdline`；
+- `the config matches this boot` —— 逐键比对 `/etc/default/a100-unlock` 与 `/proc/cmdline`；
   冷启动键不一致 = 失败（"apply 了吗？重启了吗？"），运行期键不一致只是警告
 - `initramfs: <当前内核的镜像>` 且里面有 `a100_unlock.ko` —— 否则模块赶不上 nvidia 之前（R16）
 - 反向信号：日志里出现 `a100_unlock: unlock failed` 直接判失败；

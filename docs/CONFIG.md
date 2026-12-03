@@ -40,7 +40,7 @@ of `remove.sh`. It needs bash 4.4+. `set`, `unset` and `apply` need root;
 
 | Command | In one sentence | Real example |
 |---|---|---|
-| `status` | Four columns side by side: what the config says, what this boot got, what the hardware reads back, and whether they agree | `sudo a100-config status` |
+| `status` | One row per switch, four data columns: what the config says, what this boot got, what the module reads back, and whether they agree | `sudo a100-config status` |
 | `set` | Change switches: cold-boot keys go to the config file only, runtime keys also land in sysfs immediately | `sudo a100-config set --preset unlocked --targets detect` |
 | `unset` | Put a key back to "follow the module default" (= delete it from the config file) | `sudo a100-config unset A100_UNLOCK_ECC` |
 | `apply` | Push the config into the bootloader: back up → atomic write → `update-grub` → readback check | `sudo a100-config apply --dry-run` |
@@ -105,12 +105,12 @@ never write an empty list:
 ### `status`: columns and states
 
 `CONFIG` comes from `/etc/default/a100-unlock`, `THIS BOOT` from
-`/proc/cmdline`, `HARDWARE` from the module's own sysfs attributes and `dmesg`,
-and `STATE` is the verdict. **Anything unreadable prints a dash; a number is
+`/proc/cmdline`, `READBACK` from the module's own sysfs attributes and `dmesg`,
+and `MATCH` is the verdict. **Anything unreadable prints a dash; a number is
 never invented.** The SM-RECONFIG row is always `—` because there is no
 readback path for it at all (see [FEATURES.md §4](FEATURES.md)).
 
-| State | Meaning | Next step |
+| MATCH | Meaning | Next step |
 |---|---|---|
 | `✓ default` | not in the config, not in this boot | nothing |
 | `✓` | config and this boot agree | nothing |
