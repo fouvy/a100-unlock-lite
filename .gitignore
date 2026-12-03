@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Build products of the kbuild module, of the top-level Makefile, and of the
+# firmware scripts. Nothing generated belongs in the tree: the NVIDIA inputs
+# and the blobs extracted from them are copyright NVIDIA and are re-fetched by
+# firmware/fetch_artifacts.py, so they must never be committed (see
+# firmware/NOTICE.md).
+
+# kbuild artifacts produced in kernel/a100_unlock/ and in build/kmod/.
+*.o
+*.ko
+*.mod
+*.mod.c
+.*.cmd
+Module.symvers
+modules.order
+
+# Everything the top-level Makefile and scripts/ generate: build/dist tarballs,
+# build/kmod, build/logs, the downloaded NVIDIA inputs and the extracted blobs.
+build/
+
+# Python bytecode from firmware/*.py.
+__pycache__/
+
+# Tool caches (clangd/compile_commands and friends).
+.cache/
+
+# Editor and OS noise.
+.DS_Store
+*.swp

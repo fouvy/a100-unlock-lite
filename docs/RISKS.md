@@ -1,0 +1,206 @@
+> 事实来源：源码（已编译通过），未经真机验证。
+
+# RISKS — 风险登记册
+
+面向要动这张卡的人。每条给出：**现象 → 影响 → 规避**。
+"现象"是能观测到的信号（dmesg 串、sysfs 读数、命令结果）；本仓库**没有真机数据**，
+所以不承诺任何性能/功耗/带宽量级，只写判据。
+
+风险按严重度排列。观测方法见 [VALIDATION.md](VALIDATION.md)，机制见
+[ARCHITECTURE.md](ARCHITECTURE.md)、寄存器契约见 [FEATURES.md](FEATURES.md)。
+
+---
+
+## R1 · 整个模块未经真机验证（最高）
+
+- **现象**：所有代码路径目前只做到"编译通过"（`./scripts/build-in-docker.sh` →
+  `build/kmod/a100_unlock.ko`）。没有任何一条真机执行记录，包括 FP64、ECC、P2P、mclk、idle。
+- **影响**：任何"应该可以"的推断都不成立；真机可能命中任何一条本表尚未预见的失败模式，
+  最坏情况是卡进入需要冷关机的状态。
+- **规避**：只在**可牺牲**的机器上首跑，并且这台机器上不要跑不能丢的数据——卡本身断电
+  就能回到未解锁状态（本模块不写 VBIOS、不写熔丝、不改几何），但显存时钟/ECC 出问题时
+  跑在上面的任务和文件系统可能先坏。准备好 `sudo ./packaging/remove.sh` 与
+  `targets=` 置空两级退路，以及一次真正的断电。
+  按 [VALIDATION.md](VALIDATION.md) 逐阶段推进，任一阶段不通过就停在那里，不要跳步。
+
+## R2 · ECC 在转换卡上未验证
+
+- **现象**：ECC 块依赖 InfoROM 的 EEN 对象 + 硅片 subrevision ≥ 1（GA100 A01P）。转换卡带着
+  CMP 170HX 的熔丝与 InfoROM，EEN 可能缺失或与 A100 期望不一致，于是
+  `a100_unlock: ECC skipped` 出现；若板卡自述开启但寄存器状态与预期不符，scrub 阶段可能报
+  `scrub coverage mismatch`、`scrub … timeout` 或 `scrub register inaccessible`。
+  注意 `ecc=2` **只能**覆盖"板卡自述关闭/无 EEN"；subrevision 不足或 InfoROM 读不到时
+  代码会拒绝写 ECC 表（`ECC refused (...): the silicon/InfoROM prerequisite failed`）。
+- **影响**：三种结果都不是好事——(a) ECC 静默未开而你以为开了（可用容量看起来一样，
+  只是没有保护）；(b) 强制打开后显存实际不可靠，出现难以归因的 CE/UCE；(c) scrub 卡住导致
+  事务失败 → FLR。
+- **规避**：首跑用 `ecc=1`（尊重板卡自述），**不要**默认 `ecc=2`。事后独立确认，
+  不要相信"事务成功"就等于 ECC 生效：对照 InfoROM EEN，并在驱动侧确认 ECC 状态。
+  出现 `ECC skipped` 而你需要 ECC 时，先查这张卡的 InfoROM/熔丝是否本来就支持，再考虑 `ecc=2`，
+  且每次只改这一个变量。
+
+## R3 · GSP DVFS 覆盖 NDIV，且不重放
+
+- **现象**：sysfs 里 `mclk_ndiv` 读回仍是你要的值，但 `mclk_mhz` 与实测频率不是。
+  运行期层是 20 ms 轮询去**收敛**目标值；GSP/RM 自己的 DVFS 也随时可能重写 `COEFF` 的 NDIV。
+  `nvidia-smi -lgc/-lmc`、`nvidia-smi -pm` 切换、驱动重载都会引发 GSP 重设时钟。
+- **影响**：NDIV 覆盖会被静默丢失，且模块**不会重放**成"永久锁定"的语义——只在轮询点重新对齐。
+  在两个轮询点之间、或卡被判定不满足六道门（D3、MEMORY 位丢失、GSP 未就绪）期间，
+  覆盖不生效。看起来"设了没用"。
+- **规避**：把 `mclk_mhz` / `status`（不是 `mclk_ndiv`）当唯一事实来源；关掉驱动侧的时钟限制
+  （不要同时用 `nvidia-smi -lmc` 之类），避免和驱动抢同一个寄存器；
+  改完参数后等一个轮询周期再看 `mclk_mhz`。若两者长期不一致，认定为与 GSP 冲突，
+  放弃 NDIV 覆盖而不是继续加压。
+
+## R4 · S3 之后可能拿不到重新解锁窗口
+
+- **现象**：S3 恢复后 `a100_unlock: unlock lost after resume`，
+  `status` 里 `resume_lost=1`；或 gate 长期不过
+  （`0x118234` 低字节不再是 `0xff`、`0x111240 & 7` 不在 `{3,5}`），结果 mclk/idle 旋钮失效。
+- **影响**：代码**不重放**这笔解锁。`PM_POST_SUSPEND` 只把该卡标成 `resume_lost=1` 并打一条
+  一次性告警，不写任何寄存器。原因是唤醒时卡已归 nvidia 所有、GSP 由它自己的
+  `dev_pm_ops` 恢复，SEC2 窗口在这个电源周期内已经关闭；重放只可能与驱动抢
+  BAR0/DMA/WPR2 并得到 `-EBUSY`，还可能干扰驱动的恢复。因此 selectors 与 P2P
+  保持掉电后的状态，**只有冷启动能重新应用**。
+- **规避**：把 S3 当**不支持**处理：生产环境用关机/重启代替挂起。
+  验证阶段必须单独跑 S3 一项（见 VALIDATION 的 S3 节），失败就用
+  `echo 1 > /sys/bus/pci/devices/<bdf>/remove` + `rescan`，或重启；
+  需要恢复解锁效果时按 R7 走 rebind。
+
+## R5 · `iommu=pt` 是硬前置
+
+- **现象**：不带 `iommu=pt` 时，事务在早期阶段就失败，常见
+  `a100_unlock: unlock failed` 配 `stage=dma` / `stage=preos`，或 `firmware did not stop`。
+- **影响**：SEC2/Booter 使用物理可见的 DMA 缓冲区；在开启 IOMMU 翻译的路径上地址翻译不在
+  验证范围，失败模式不可预测，最坏留卡在半途状态需要 FLR/冷关机。
+- **规避**：内核命令行必须有 `iommu=pt`（`install.sh` 只提示、不代改，要自己写进 bootloader
+  并重建 initramfs）。启动后用 `cat /proc/cmdline` 确认。
+  若环境强制要求翻译模式（例如必需 vfio 隔离），把该卡移出解锁范围
+  （`targets=` 不列它），不要指望本模块在这种模式下工作。
+
+## R6 · 固件取自 610.43.03（与目标机驱动版本是两件事）
+
+- **现象**：固件缺失或版本对不上 → `a100_unlock: firmware load failed (%d)`；
+  镜像尺寸/签名段校验不匹配（booter `expect`：image 60160、1 个 384 字节签名、
+  `os_data_off=34560` 等）→ 事务失败。
+- **影响**：整个解锁不发生。booter 镜像和 patch 位置是从 610.43.03 的具体 blob 算出来的，
+  换**固件来源**等于换镜像内容，偏移一错就全盘失败（不会"部分生效"，这是好事）。
+  注意这里两次提到的是固件来源，不是目标机装的驱动：本模块不读目标机驱动的版本，
+  也不校验它，所以"驱动版本对不对"目前**没有任何运行时检查**，
+  只能靠你自己记录并在出问题时回看。
+- **规避**：`/usr/lib/firmware/a100-unlock/610.43.03/` 下的四个文件
+  （`gsp_tu10x.bin`、`gsp_boot_ga100.bin`、`gsp_boot_desc_ga100.bin`、
+  `booter_load_ga100.bin`）必须来自 **610.43.03**；不要混用其它版本目录。
+  升级 nvidia 驱动版本时，把它当作"需要重新验证整个流程"的事件，而不是"改个目录名"。
+  输入缓存在 `~/.cache/a100-unlock/`，离线环境用 `install.sh --offline DIR`。
+  （`falcon_loader.bin` 随包但不用，缺它不影响。）
+
+## R7 · PLM 实际未开 → `-EACCES` → `mclk_blocked`，需 rebind/重启
+
+- **现象**：`status` 里该卡显示 `mclk_blocked`；设置 `mclk_ndiv` 后 `mclk_mhz` 不动。
+  运行期写 `0x9a3c7c` / `0x9a0168` 后面的 PLL/refresh 寄存器返回 `-EACCES`。
+- **影响**：内存时钟与 HBM idle 两个功能对该卡**永久失效**（本次生命周期内不再重试），
+  直到重新绑定驱动或重启。
+- **规避**：这两个 PLM 由 privileged 表打开、并由 handover **刻意不锁**；如果被别的固件
+  重新锁上，运行期层不会在设备被驱动持有时尝试解锁（那会需要走 SEC2，等于重跑整个事务）。
+  恢复办法：解绑/重绑 nvidia（`remove` + `rescan`，或直接 `modprobe -r nvidia` 再加载）
+  使解锁层重新获得窗口；最稳妥是重启走 initramfs 全流程。诊断时先看
+  `a100_unlock: plm feat=%#x rd=%#x wr=%#x …` 那行确认权限到底是谁的。
+
+## R8 · WPR2 置起后需要冷关机
+
+- **现象**：事务失败进入 `stage=flr` 后仍然不对（例如 `post_wpr2` 读数异常、
+  或 `final memory configuration rejected`）；卡看起来"卡住"，GSP 起不来。
+- **影响**：WPR（保护范围）类状态不被 warm reboot 清除——这类寄存器需要**完全掉电**才回正。
+  带 WPR2 残留继续启动，可能反复失败在同一个阶段。
+- **规避**：怀疑 WPR 残留时，关机并**拔电/断电等待数十秒**再上电（cold boot），
+  不要只用 `reboot`。这也是首跑必须物理在场（或有可远程控制的 PDU）的原因。
+
+## R9 · DMA 内存保留（`retained`）与模块钉住
+
+- **现象**：`a100_unlock: resources retained=… firmware_started=1 quiesced=0`，
+  且模块无法卸载（`rmmod` 报 in use）。
+- **影响**：当固件没有确认静默时，模块**故意**不释放 DMA 页并调用 `__module_get` 增加引用——
+  提前释放会让仍在跑的 SEC2/GSP 写进已归还给伙伴系统的页面，造成随机内存损坏。
+  代价是这块内存一直被占、模块不能被卸载，只能重启清理。
+- **规避**：把 `quiesced=0` 当作硬警告：说明上一次事务留下了仍在运行的固件。
+  此时**不要**试图 rmmod、也不要 remove/rescan；直接冷关机（见 R8）后再装回来。
+  正常成功路径应看到 `unlocked` 且 retained 不报警。
+
+## R10 · sysfs 读回是"目标值"而不是实测值
+
+- **现象**：`cat mclk_ndiv` 返回你写进去的数，`cat mclk_mhz` 却是另一个数——这不是 bug。
+- **影响**：任何以 `mclk_ndiv` 为依据的验证/自动化脚本都会得出虚假的"成功"结论。
+  （而且 show 路径**不碰 BAR0**，所以它不可能告诉你硬件的真实状态。）
+- **规避**：验证只读 `mclk_mhz` 和 `status`。写脚本时把 `mclk_mhz` 作为断言对象，
+  `mclk_ndiv` 仅用于确认参数被接受。`mclk_mhz` 读到 `0` 表示**没有新鲜读数**
+  （此刻读不到 PLL，或设备刚脱离可访问状态），不是"频率掉到 0"；
+  `status` 里的 `mclk_valid=0` 是同一个信号。
+
+## R11 · 计数器寄生导致 HBM idle 可能永不生效
+
+- **现象**：卡明明空闲，`status` 却一直显示 busy，日志有
+  `a100_unlock: activity counter coverage missing`；idle 降频从不发生，`mclk_mhz` 不下到
+  `a100_hbm_idle_ndiv` 对应的频率。
+- **影响**：三个 mask bank 必须共同覆盖必需事件 `{0x00380081, 0x00700000, 0x00000007}`。
+  模块不自己申请 PMU 计数器，只寄生 RM 已配置的槽位；一旦驱动没配出足够覆盖，
+  **永久判 busy**，idle governor 静默失效（保守设计：没有可信活跃度证据就不降频）。
+- **规避**：验收时先看有没有那行 coverage 缺失日志——这是"idle 没生效"的第一诊断信号。
+  若出现，`a100_hbm_idle_ms` 显式设为 `0` 接受 governor 不工作（它只做 1 s 慢轮询维护），
+  不要靠调小 `idle_ms` 去"逼"它。也不要为了凑计数器去改写 `0x10b*` 区段——那是 RM 的资源。
+
+## R12 · 无 VCO 校验，NDIV 只有 30..80 钳位
+
+- **现象**：写入 `a100_mclk_ndiv=80` 被接受，`mclk_mhz` 按 `27 MHz × NDIV / MDIV / PLDIV`
+  算出偏高频率；模块不会拒绝、也不会告警"这超出 PLL 的 VCO 可用区间"。
+  只有越界值（`<30`、`>80` 且非 0）会被拒并打
+  `a100_unlock: ignoring a100_mclk_ndiv=%d, valid values are 30..80 or 0`。
+- **影响**：30..80 区间内**没人替你判断锁相环能不能锁**。写高 NDIV 就是超频
+  （日志会记 `OVERCLOCK:`），可能造成显存数据错误、卡挂起、需要冷启动恢复，
+  而这些都不是模块能预检的。
+- **规避**：从 `0`（启动 profile）出发，小步上调，每一步用真实 HBM 带宽/ECC 错误率压测；
+  出现任何 CE/UCE 或挂起就退回上一个值并把它视为上限。不要相信"没报错就是安全"。
+  写完必须看 `mclk_mhz` 是否落进合理范围，并确认 `LOCK` 位（`0x98bc90` bit5）语义正常。
+
+## R13 · 事务失败 → FLR 的残余风险
+
+- **现象**：`a100_unlock: unlock failed` 配 `stage=flr post_wpr2=… cmd=… chip=…`。
+- **影响**：失败路径会 FLR，但 FLR 只重置功能，不重置所有 sticky 的 PLM/WPR 语义；
+  若失败发生在 WPR2/PLM 已部分生效之后，warm reboot 未必清理干净（见 R8）。
+- **规避**：把首次出现的 `unlock failed` 当分界线——之后的每一次调试都从**冷启动**开始，
+  避免在已经半坏的卡状态上继续叠加尝试。
+  保留 `a100_unlock: failure %s:%u error=%d … last_mmio=%#x:%#x` 整行用于定位。
+
+## R14 · P2P 回读失败会连累整笔事务
+
+- **现象**：`a100_unlock: P2P secure-option read override failed` 紧跟 `unlock failed`；
+  trap 被拆（`0x122678 = 0`）后整笔 `-EIO` → FLR。
+- **影响**：P2P 是唯一"host 侧硬校验"的项目，所以在需要 P2P 的机器上，
+  一个硬件差异就能让 FP64/ECC 一起拿不到（全有或全无）。
+- **规避**：不需要 P2P 时用 `p2p=0` 先把其它功能验通，再单独打开 `p2p=1` 复现与定位。
+  成功时对应日志是 `a100_unlock: PCIe P2P mailbox permissions and read override enabled`。
+
+## R15 · 转换卡身份前提不成立
+
+- **现象**：`a100_unlock: no supported card at …` 或 `no targeted card present`；
+  或 `lspci -nd ::0302` 看到的不是 `10de:20b5`。
+- **影响**：卡没刷成 A100 VBIOS、熔丝未改、或 `targets` 写错（分隔符必须是逗号、
+  ID 必须是完整 BDF 或 `vendor:device` 十六进制不带 `0x`）时，模块什么都不做。
+  CMP 170HX 的 ID **有意不在** `cards[]` 里（那些 ID 只在 gpu-unlock 的卡专用内存几何表下
+  有意义，本模块不写几何表）。
+- **规避**：先把枚举身份验对再谈解锁：确认 VBIOS 是 A100 的 92.00.A0.00.03、
+  确认 `10de:20b5` 与 device ID `0x20b5`，并只把你**亲自验证过**的 ID 写进 `targets`。
+  想临时停用整个模块，把 `targets=` 置空即可。
+
+## R16 · 加载顺序/打包配置错误（静默不干活）
+
+- **现象**：dmesg 里完全没有 `a100_unlock: unlocked`，同时 nvidia 已经绑定成功；
+  或 `a100_unlock: already bound, left alone`；或 `runtime layer did not attach` /
+  `runtime layer unavailable (%d), clock and idle knobs disabled`。
+- **影响**：解锁没发生但系统看起来正常——最容易长期被忽略的一类失败：你以为在用 A100 特性，
+  其实一直没用。
+- **规避**：确认三件事全部成立：(1) `/etc/modprobe.d/a100-unlock.conf` 里的
+  `softdep nvidia pre: a100_unlock`；(2) 模块确实在 initramfs 内
+  （dracut `force_drivers` / initramfs-tools init-top 脚本 / mkinitcpio 把模块排在
+  `MODULES` 里 nvidia 之前），改过 drop-in 后**重建过 initramfs**；(3) `targets` 非空。
+  每次安装后都跑一遍 VALIDATION 的"加载顺序"检查项，别只看 `nvidia-smi` 能起来。

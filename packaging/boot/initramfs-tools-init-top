@@ -1,0 +1,33 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Installed as /usr/share/initramfs-tools/scripts/init-top/a100-unlock.
+#
+# Why init-top and not modules.d: initramfs-tools runs init-top/udev, which
+# coldplugs the PCI devices and lets udev load nvidia for the card, before it
+# ever processes the modules.d list. Loading the unlock from modules.d is
+# therefore later than the driver it has to precede, so this script probes the
+# module directly from init-top, ahead of the udev coldplug.
+#
+# The module is inert unless a100_unlock.targets= is on the kernel command
+# line, so this is a no-op on a machine without a converted card.
+#
+# Runs under the initramfs' BusyBox ash: POSIX shell only.
+PREREQ=""
+
+prereqs()
+{
+	echo "$PREREQ"
+}
+
+case $1 in
+prereqs)
+	prereqs
+	exit 0
+	;;
+esac
+
+# modprobe -q: stay silent when the module is not in this image (a kernel
+# built without it must still boot), and never fail the boot over it.
+modprobe -q a100_unlock
+
+exit 0

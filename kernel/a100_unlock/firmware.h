@@ -1,0 +1,76 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef A100_UNLOCK_FIRMWARE_H
+#define A100_UNLOCK_FIRMWARE_H
+
+#include "prep.h"
+#include "device.h"
+#include "recipes.h"
+
+struct firmware;
+
+/* Immutable after preparation, including decoded metadata. Owns gsp and boot.
+ * key is the family file set this slot was claimed for. */
+struct a100_unlock_firmware {
+	const struct gu_fw_desc *key;
+	const struct firmware *gsp, *boot;
+	struct a100_unlock_span image_span, sig_span;
+	struct a100_unlock_boot_desc boot_desc;
+	struct a100_unlock_radix_plan radix;
+	bool prepared;
+	int error;
+};
+
+/* A loaded Booter image. Families that share a gu_booter share one slot. */
+struct a100_unlock_booter {
+	const struct gu_booter *key;
+	const struct firmware *fw;
+	struct a100_unlock_booter_hdr hdr;
+};
+
+#define GU_SHARED_BUNDLES 3
+#define GU_SHARED_BOOTERS 3
+
+/* One coordination round. Bundles and Booters are interned by descriptor
+ * pointer, so families that share a Booter load it once. */
+struct a100_unlock_shared {
+	struct a100_unlock_firmware bundle[GU_SHARED_BUNDLES];
+	struct a100_unlock_booter booter[GU_SHARED_BOOTERS];
+	const struct firmware *loader;
+	const char *loader_name;
+};
+
+static inline const struct a100_unlock_firmware *
+a100_unlock_bundle_find(const struct a100_unlock_shared *shared,
+			   const struct gu_fw_desc *fw)
+{
+	unsigned int i;
+
+	if (!shared || !fw)
+		return NULL;
+	for (i = 0; i < GU_SHARED_BUNDLES; i++)
+		if (shared->bundle[i].key == fw)
+			return &shared->bundle[i];
+	return NULL;
+}
+
+static inline const struct a100_unlock_booter *
+a100_unlock_booter_find(const struct a100_unlock_shared *shared,
+			   const struct gu_booter *desc)
+{
+	unsigned int i;
+
+	if (!shared || !desc)
+		return NULL;
+	for (i = 0; i < GU_SHARED_BOOTERS; i++)
+		if (shared->booter[i].key == desc)
+			return &shared->booter[i];
+	return NULL;
+}
+
+/* Serial preparation only; no workers may run until all calls have returned.
+ * Cache failures for this round without invalidating another family's assets.
+ * A fresh round starts after release_shared(), including on resume. */
+int a100_unlock_load_shared(const struct gu_device *device, struct a100_unlock_shared *shared);
+void a100_unlock_release_shared(struct a100_unlock_shared *shared);
+
+#endif
