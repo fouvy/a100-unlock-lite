@@ -1152,7 +1152,9 @@ cmd_verify() {
 		r_warn "${A100_MODULE_DIR} 里没有 ${A100_MODULE}.ko"
 	fi
 	if [ "${armed}" = 1 ] && command -v dkms >/dev/null 2>&1; then
-		if dkms status 2>/dev/null | grep -q "^${A100_PKG}/"; then
+		local dkms_out
+		dkms_out=$(dkms status 2>/dev/null || true)
+		if a100_output_has_line "${dkms_out}" "${A100_PKG}/"; then
 			r_ok "dkms 认得 ${A100_PKG}"
 		else
 			r_warn "dkms status 里没有 ${A100_PKG}，模块是手工放进去的？"
@@ -1187,10 +1189,14 @@ cmd_verify() {
 	elif [ "${armed}" = 1 ] && [ -n "${log}" ]; then
 		r_warn "日志里没有 pass=M/M 记录（老日志被 ring buffer 挤掉了？重启后再看）"
 	fi
-	if printf '%s\n' "${log}" | grep -q "${A100_MODULE}: unlock failed" 2>/dev/null; then
+	# Matched in the shell, not through a pipe: ${log} is the whole ring buffer
+	# and blows past the 64 KiB pipe buffer, so `grep -q` would exit early and
+	# SIGPIPE the producer under pipefail - turning a real failure line into
+	# "no such line".
+	if [[ ${log} == *"${A100_MODULE}: unlock failed"* ]]; then
 		r_fail "日志里有 '${A100_MODULE}: unlock failed'：至少一张卡的事务失败"
 	fi
-	if printf '%s\n' "${log}" | grep -q "runtime layer" 2>/dev/null; then
+	if [[ ${log} == *"runtime layer"* ]]; then
 		r_warn "日志提到 runtime layer 不可用：mclk / hbm_idle 这些运行期开关会是死的"
 	fi
 
@@ -1244,7 +1250,9 @@ cmd_verify() {
 			command -v "${l}" >/dev/null 2>&1 && lister=${l}
 		done
 		if [ -n "${lister}" ] && [ -z "${A100_ROOT}" ]; then
-			if "${lister}" "${images[0]}" 2>/dev/null | grep -q "${A100_MODULE}.ko"; then
+			local listing
+			listing=$("${lister}" "${images[0]}" 2>/dev/null || true)
+			if [[ ${listing} == *"${A100_MODULE}.ko"* ]]; then
 				r_ok "${images[0]##*/} 里有 ${A100_MODULE}.ko"
 			else
 				r_fail "${images[0]##*/} 里没有 ${A100_MODULE}.ko：解锁不会在 nvidia 绑定之前运行"

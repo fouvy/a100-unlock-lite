@@ -172,9 +172,18 @@ fi
 if ! module_installed; then
 	if [ "${DRY_RUN}" -eq 1 ]; then
 		warn "dry run: ${MODPATH}/a100_unlock.ko(.xz) does not exist (expected, nothing was built)"
-	elif command -v dkms >/dev/null 2>&1 && dkms status -m "${PKG}" -v "${VERSION}" 2>/dev/null | grep -q installed; then
-		die "dkms says ${PKG}/${VERSION} is installed for $(uname -r) but no a100_unlock module is in ${MODPATH}; dkms' record has drifted from the filesystem, clear it with 'dkms remove ${PKG}/${VERSION} --all' and install again"
 	else
+		# Captured, not piped: under pipefail a `grep -q` that matches early
+		# SIGPIPEs dkms and turns a present record into a failed pipeline.
+		dkms_state=""
+		if command -v dkms >/dev/null 2>&1; then
+			dkms_state=$(dkms status -m "${PKG}" -v "${VERSION}" 2>/dev/null || true)
+		fi
+		case ${dkms_state} in
+		*installed*)
+			die "dkms says ${PKG}/${VERSION} is installed for $(uname -r) but no a100_unlock module is in ${MODPATH}; dkms' record has drifted from the filesystem, clear it with 'dkms remove ${PKG}/${VERSION} --all' and install again"
+			;;
+		esac
 		die "no a100_unlock module in ${MODPATH} after installing ${PKG}/${VERSION} for $(uname -r)"
 	fi
 fi

@@ -158,7 +158,10 @@ echo "  cli          /usr/sbin/${CLI} and ${SHAREDIR}/lib"
 echo "  config       ${SYSCONFIG}               -> ${keptconfig}"
 echo "  firmware     ${FWROOT}/${NV_VERSION}  -> ${kept}"
 echo "  licenses     ${LICENSEDIR}            -> ${kept}"
-if lsmod 2>/dev/null | grep -q "^${MODULE} "; then
+# Captured, not piped: `grep -q` exits early, lsmod takes SIGPIPE, and under
+# pipefail the pipeline then reads as "not loaded" on a machine where it is.
+lsmod_out=$(lsmod 2>/dev/null || true)
+if [[ $'\n'${lsmod_out}$'\n' == *$'\n'"${MODULE} "* ]]; then
 	warn "${MODULE} is still loaded: removing the files does not undo the unlock, and rmmod only succeeds on the clean path (docs/RISKS.md R7)"
 fi
 
@@ -177,7 +180,8 @@ if command -v dkms >/dev/null 2>&1; then
 	# removal by hand, rather than be left with a half-cleaned dkms database and
 	# no trail. It is also routed through run() so --dry-run only prints it.
 	dkms_removal_ok=1
-	if dkms status 2>/dev/null | grep -q "^${PKG}/${VERSION}"; then
+	dkms_out=$(dkms status 2>/dev/null || true)
+	if [[ $'\n'${dkms_out}$'\n' == *$'\n'"${PKG}/${VERSION}"* ]]; then
 		# Uninstall for the running kernel first; --all then covers the other
 		# kernels. A failure does not abort the rollback, but it is recorded so
 		# the bookkeeping cleanup below is skipped.

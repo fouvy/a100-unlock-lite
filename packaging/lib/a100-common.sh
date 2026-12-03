@@ -97,6 +97,23 @@ a100_step() {
 
 a100_note() { printf '    %s\n' "$*"; }
 
+# a100_output_has_line <captured-output> <prefix>: does any line of the captured
+# output start with <prefix>?
+#
+# Do not pipe a command into `grep -q` in these scripts. They all run under
+# `set -o pipefail`, grep exits the moment it matches, the producer then writes
+# into a closed pipe, takes SIGPIPE, and the pipeline reports 141 - so a value
+# that is present reads as absent. This was measured, not reasoned about: it
+# made `verify` report a missing module on a machine that had just booted with
+# that module in its initramfs (lsinitramfs prints ~1600 lines), and it made the
+# dkms state checks in install.sh and remove.sh unreliable for the same reason.
+# Capture the output first, then match it in the shell.
+a100_output_has_line() {
+	local out=${1-} prefix=${2-}
+	[ -n "${prefix}" ] || return 1
+	[[ $'\n'${out}$'\n' == *$'\n'"${prefix}"* ]]
+}
+
 # run <cmd...>: the single place every change to the system goes through, so
 # --dry-run can stop all of them at once. A command that is allowed to fail
 # carries its own "|| true" and says why, exactly as in install.sh.
