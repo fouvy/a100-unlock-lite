@@ -288,4 +288,29 @@
   上面三处 `$(uname -r)` 指的是**当前正在运行**的内核。升级内核后请先重启到新内核再执行；
   如果抢在重启前做，要把三处都换成新内核的版本号，否则修好的是旧内核，新内核第一次启动
   仍然是压缩版。
+
+### R16b · `dkms` 说装好了，但模块文件根本不存在
+
+- **现象（实测 2026-12-03）**：`install.sh` 一路跑完、没有报错，`dkms status` 也显示
+  `a100-unlock/0.1.0 ... installed`，但 `/lib/modules/$(uname -r)/updates/dkms/` 里
+  **没有任何 `a100_unlock` 文件**。重启后模块没加载，`dmesg` 里没有一条 `a100_unlock`，
+  整台机器看起来完全正常——和 R16a 一样的症状，但成因不同。
+- **成因**：`dkms install` 认为该版本"已经安装"时会打印
+  `already installed ... skip` 并**直接返回成功、什么都不复制**。而它的安装记录可以和
+  文件系统脱节：跑过一次 `remove.sh` 但清得不彻底，或者手工删过 `/lib/modules` 下的模块，
+  记录就会留下来。此后 `install.sh` 里的 `unxz` 因为找不到 `.ko.xz` 被 `[ -f ]` 静默跳过，
+  `depmod` 正常，initramfs 照常重建（只是不含模块），最后打印"安装完成"。
+- **影响**：解锁从未发生。这比 R16a 更隐蔽，因为 `dkms status` 还会主动告诉你"已安装"。
+- **规避**：`install.sh` 现在会在 `dkms install` 之后**核对文件是否存在**，不存在就用
+  `--force` 重试一次，仍然不存在就以非零退出并说明是 dkms 记录与文件系统脱节。
+  手工核对与修复：
+
+  ```sh
+  ls -l /lib/modules/$(uname -r)/updates/dkms/ | grep a100_unlock   # 必须能看到 .ko
+  sudo dkms remove a100-unlock/0.1.0 --all        # 清掉漂移的记录
+  sudo dkms install --force -m a100-unlock -v 0.1.0 -k "$(uname -r)"
+  # 之后仍然要走 R16a 的三步：unxz → depmod → update-initramfs
+  ```
+
+  一句话判据：**`dkms status` 说 installed 不算数，`ls` 能看到 `.ko` 才算。**
 - **判定方法**：`lsmod | grep a100_unlock` 有输出，且 `dmesg | grep 'a100_unlock: unlocked'` 有记录。

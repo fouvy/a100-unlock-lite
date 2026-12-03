@@ -147,6 +147,35 @@ run dkms add "${PKG}/${VERSION}"
 run dkms build -m "${PKG}" -v "${VERSION}" -k "$(uname -r)"
 run dkms install -m "${PKG}" -v "${VERSION}" -k "$(uname -r)"
 
+# `dkms install` exits 0 and copies nothing when it believes the module is
+# already installed, and its record can outlive the file: a remove.sh run whose
+# dkms state was not cleared, or a module deleted by hand, leaves dkms saying
+# "already installed ... skip" over an empty /lib/modules. Measured on the
+# reference machine: install.sh reported success, the unxz step below found no
+# .ko.xz and skipped, depmod was happy, the initramfs rebuilt without the module
+# and the machine booted looking normal with the unlock never running. The
+# recorded state is not evidence that the artifact exists, so check the artifact.
+#
+# --force is what makes dkms write over its own record, so it is the retry, not
+# the default: a normal install should never need it.
+MODPATH="/lib/modules/$(uname -r)/updates/dkms"
+module_installed() {
+	[ -f "${MODPATH}/a100_unlock.ko.xz" ] || [ -f "${MODPATH}/a100_unlock.ko" ]
+}
+if ! module_installed && [ "${DRY_RUN}" -ne 1 ]; then
+	warn "dkms install left no a100_unlock module in ${MODPATH}; retrying with --force"
+	run dkms install --force -m "${PKG}" -v "${VERSION}" -k "$(uname -r)"
+fi
+if ! module_installed; then
+	if [ "${DRY_RUN}" -eq 1 ]; then
+		warn "dry run: ${MODPATH}/a100_unlock.ko(.xz) does not exist (expected, nothing was built)"
+	elif command -v dkms >/dev/null 2>&1 && dkms status -m "${PKG}" -v "${VERSION}" 2>/dev/null | grep -q installed; then
+		die "dkms says ${PKG}/${VERSION} is installed for $(uname -r) but no a100_unlock module is in ${MODPATH}; dkms' record has drifted from the filesystem, clear it with 'dkms remove ${PKG}/${VERSION} --all' and install again"
+	else
+		die "no a100_unlock module in ${MODPATH} after installing ${PKG}/${VERSION} for $(uname -r)"
+	fi
+fi
+
 # ------------------------------------------------------------------ 3. firmware
 if [ "${WITH_FIRMWARE}" -eq 1 ]; then
 	step "Fetching and extracting the GA100 firmware"
@@ -202,7 +231,8 @@ run make install-licenses
 # silent `modprobe -q` dropped the module and the boot transaction never ran,
 # while the same bytes decompressed load fine. Store it uncompressed: the
 # smaller file buys nothing here and costs a silent, hard-to-diagnose failure.
-MODPATH="/lib/modules/$(uname -r)/updates/dkms"
+# MODPATH is set above, together with the existence check that stops this step
+# from being the silent no-op it once was.
 if [ "${DRY_RUN}" -eq 1 ]; then
 	printf '    + unxz -f %s/a100_unlock.ko.xz (if present)\n' "${MODPATH}"
 elif [ -f "${MODPATH}/a100_unlock.ko.xz" ]; then

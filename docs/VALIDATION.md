@@ -98,6 +98,12 @@
 
 - [ ] `sudo ./packaging/install.sh --dry-run` 输出的六步动作符合预期
 - [ ] `sudo ./packaging/install.sh` 成功
+- [ ] **装完立刻确认文件真的在**：
+      `ls -l /lib/modules/$(uname -r)/updates/dkms/ | grep a100_unlock`
+      → 必须看到 `a100_unlock.ko`（不是 `.ko.xz`）。`dkms status` 说 installed
+      **不算证据**：记录可以和文件系统脱节，之后每一步都不会报错（R16b）
+- [ ] `lsinitramfs /boot/initrd.img-$(uname -r) | grep a100_unlock`
+      → 必须能看到 `.../updates/dkms/a100_unlock.ko`（R16a）
 - [ ] 重启后 `lsmod | grep a100_unlock` 有输出，且**时间戳早于 nvidia**（softdep 生效）
 
 **通过判据**：模块在 initramfs 阶段就已加载；`dmesg` 出现 `a100_unlock: unlocked`。
