@@ -285,8 +285,9 @@ cat <<EOF
      line. If the kernel turns the IOMMU on by default, add intel_iommu=on on
      Intel hosts or amd_iommu=on on AMD hosts alongside iommu=pt.
 
-  With GRUB, edit /etc/default/grub and append both to GRUB_CMDLINE_LINUX, then
-  run update-grub (Debian/Ubuntu) or grub2-mkconfig -o /boot/grub2/grub.cfg
+  With GRUB, edit /etc/default/grub and append targets= to GRUB_CMDLINE_LINUX
+  (add iommu=pt too only if your card's DMA is translated, per the check above),
+  then run update-grub (Debian/Ubuntu) or grub2-mkconfig -o /boot/grub2/grub.cfg
   (Fedora/RHEL). With systemd-boot add them to the options line of the entry in
   /boot/loader/entries/. This installer does not modify the bootloader for you.
 

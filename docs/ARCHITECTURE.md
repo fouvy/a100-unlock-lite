@@ -124,6 +124,9 @@ BAR0 必须至少映射 `A100_BAR0_MIN_LEN = 0x9a4000`，因为要覆盖 FBPA �
 - `-EACCES`（PLM 实际未开）→ 该卡标 `mclk_blocked`，运行期不再重试，需 rebind 或重启。
 - PCI bus notifier 用来感知绑定/解绑与 D3→D0 变化，从而重新评估门；轮询周期 20 ms，
   governor 关闭时 1 s。
+- **只读诊断是唯一例外**：`probe` 属性也读 BAR0，但它不写任何寄存器，所以走的是更弱的
+  条件（只在 D0 时读），不过六道门。它必须在 `card->lock` 下读并与拆除互斥，否则读会落到
+  已解除映射的窗口；读失败统一按 `~0u` / `0xbadf0000` / `0xbad00000` 三种模式标注。
 
 ## 5. 多卡与固件 interning
 
@@ -153,5 +156,5 @@ BAR0 必须至少映射 `A100_BAR0_MIN_LEN = 0x9a4000`，因为要覆盖 FBPA �
 - initramfs drop-in 保证模块在 root 切换前就在（dracut `force_drivers` /
   initramfs-tools init-top 脚本 / mkinitcpio 插到 `MODULES` 里 nvidia 之前）；
 - 固件目录名固定为 `.../610.43.03/`：它指的是**固件取自哪个 NVIDIA 发行包**，
-  与目标机安装的 nvidia 驱动版本无关；两者能否搭配尚未真机验证；
+  与目标机安装的 nvidia 驱动版本无关；两者能否搭配只验证过 615.71.09 那一组，其它组合没有证据；
 - `check-kbuild` / `check-dkms-version` 在构建前挡住不合适的内核头文件与过旧 dkms。

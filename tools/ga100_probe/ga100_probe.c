@@ -91,43 +91,53 @@ static bool ga100_probe_inaccessible(u32 value)
 }
 
 /*
- * Whether the BAR may be touched right now.
- *
- * A reference keeps the struct alive after the device is gone, but the MMIO
- * window is not safe to read then: the bridge may already be gone and an
- * access can surface as a machine check rather than an error pattern. So both
- * conditions are required: still present, and powered in D0.
+ * Room kept free so the truncation notice can still be written when the page
+ * runs out. One card is ~1.3 kB, so three of them already exceed a 4 KiB page:
+ * without this the dump would just stop mid-row and look complete.
  */
-static bool ga100_probe_present(struct ga100_probe_card *card)
-{
-	return pci_device_is_present(card->pdev);
-}
+#define GA100_PROBE_RESERVE	128
 
 static ssize_t dump_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
 	size_t size = PAGE_SIZE;
-	int len = 0, n, c;
+	int len = 0, n, c, shown = 0;
 	unsigned int i;
+	bool truncated = false;
 
 	if (!ga100_probe_count)
 		return scnprintf(buf, size, "no card attached\n");
 
 	for (c = 0; c < ga100_probe_count; c++) {
 		struct ga100_probe_card *card = &ga100_probe_cards[c];
-		bool present = ga100_probe_present(card);
+		/*
+		 * Both conditions are required before touching the BAR: a
+		 * reference keeps the struct alive after the device is gone,
+		 * but the window is not safe to read then - the bridge may
+		 * already be gone and the access can surface as a machine check
+		 * rather than as an error pattern. D0 matters separately: a
+		 * suspended function answers with an error pattern instead of
+		 * failing, which is indistinguishable from a closed window.
+		 */
+		bool present = pci_device_is_present(card->pdev);
 		bool readable = present && card->pdev->current_state == PCI_D0;
 
+		if (size <= GA100_PROBE_RESERVE) {
+			truncated = true;
+			break;
+		}
 		n = scnprintf(buf + len, size, "=== %s present=%d readable=%d ===\n",
 			      pci_name(card->pdev), present, readable);
 		len += n;
 		size -= n;
-		if (size <= 1)
-			break;
 
 		for (i = 0; i < ARRAY_SIZE(ga100_probe_table); i++) {
 			const struct ga100_probe_entry *e = &ga100_probe_table[i];
 			u32 value;
 
+			if (size <= GA100_PROBE_RESERVE) {
+				truncated = true;
+				break;
+			}
 			value = readable ? readl(card->bar + e->offset) : 0;
 
 			n = scnprintf(buf + len, size, "%-18s %#010x = %#010x%s\n",
@@ -138,20 +148,17 @@ static ssize_t dump_show(struct kobject *kobj, struct kobj_attribute *attr, char
 					     "  (unreadable)" : ""));
 			len += n;
 			size -= n;
-			if (size <= 1)
-				break;
 		}
-		if (size <= 1) {
-			/*
-			 * One card is ~1.3 kB, so three of them already exceed a
-			 * 4 KiB page. Say so instead of printing a silently
-			 * truncated dump that looks complete.
-			 */
-			n = scnprintf(buf + len, size, "(truncated: %d of %d cards shown)\n",
-				      c + 1, ga100_probe_count);
-			len += n;
+		if (truncated)
 			break;
-		}
+		shown++;
+	}
+
+	if (truncated) {
+		n = scnprintf(buf + len, size,
+			      "(truncated: %d of %d cards shown)\n",
+			      shown, ga100_probe_count);
+		len += n;
 	}
 	return len;
 }
@@ -235,6 +242,17 @@ static void __exit ga100_probe_exit(void)
 {
 	int c;
 
+	/*
+	 * Drain sysfs first. Removing the group is what waits for a dump_show()
+	 * that is already running, so the BAR cannot be unmapped and the device
+	 * references cannot be dropped while a callback still uses them.
+	 */
+	if (ga100_probe_root) {
+		sysfs_remove_group(ga100_probe_root, &ga100_probe_group);
+		kobject_put(ga100_probe_root);
+		ga100_probe_root = NULL;
+	}
+
 	for (c = 0; c < ga100_probe_count; c++) {
 		if (ga100_probe_cards[c].bar)
 			pci_iounmap(ga100_probe_cards[c].pdev, ga100_probe_cards[c].bar);
@@ -243,11 +261,6 @@ static void __exit ga100_probe_exit(void)
 	}
 	ga100_probe_count = 0;
 
-	if (ga100_probe_root) {
-		sysfs_remove_group(ga100_probe_root, &ga100_probe_group);
-		kobject_put(ga100_probe_root);
-		ga100_probe_root = NULL;
-	}
 	pr_info(GA100_PROBE_NAME ": unloaded\n");
 }
 

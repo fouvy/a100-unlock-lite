@@ -59,8 +59,8 @@
 - [ ] Secure Boot 关闭：`mokutil --sb-state`（或已按你的环境签名）
 - [ ] 记下目标机当前的 nvidia 驱动版本：`cat /proc/driver/nvidia/version`
       → **这不是"必须等于 610.43.03"**。610.43.03 只是本模块固件包的来源版本；
-        目标机装哪个驱动由你决定，但**它和本模块的兼容性尚无任何验证记录**，
-        所以要把实际版本写进实验记录，出问题时它是第一个怀疑对象
+        目标机装哪个驱动由你决定，但**兼容性只验证过实测记录里的 615.71.09 那一组**，
+        其它版本按未验证组合对待，把实际版本写进实验记录，出问题时它是第一个怀疑对象
 - [ ] 固件四件齐全：`ls -l /usr/lib/firmware/a100-unlock/610.43.03/`
       → `gsp_tu10x.bin`、`gsp_boot_ga100.bin`、`gsp_boot_desc_ga100.bin`、`booter_load_ga100.bin`
       （`falcon_loader.bin` 存在但模块不用）
@@ -155,7 +155,7 @@
       无 `timeout` / `coverage mismatch` / `register inaccessible`）
 - [ ] 寄存器确认：`probe` 里 `top.ecc_ctrl = 0x20000061`（bit0 MASTER_EN、bit6 SIDEBAND_EN 都为 1）
 - [ ] **不要用 `nvidia-smi` 判断 ECC**：它一定报 `N/A`，SRAM 计数器也是 `N/A`（R2）。
-      这是 InfoROM 决定的，换个驱动版本也不会变
+      这是 InfoROM 决定的，与 ECC 是否在跑无关（验证于 615.71.09，别的版本没测过）
 - [ ] 记录空闲 HBM 温度：`nvidia-smi --query-gpu=temperature.memory`
 
 **通过判据**：`hbm_ecc=1` + `sideband=1` + scrub 无异常 + `ecc_ctrl` 的 bit0/bit6 为 1。
