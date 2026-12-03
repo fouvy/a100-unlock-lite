@@ -365,8 +365,8 @@ test_dry_run_writes_nothing() {
 	expect_contains "${CLI_OUT}" "a100_unlock.fma=1" "the token it would add" || return
 	expect_contains "${CLI_OUT}" "a100_unlock.ecc=2" "the ecc token" || return
 	expect_contains "${CLI_OUT}" "update-grub" "the command it would run" || return
-	expect_contains "${CLI_OUT}" "备份" "the backup path it would use" || return
-	expect_not_contains "${CLI_OUT}" "确认执行" "--dry-run must not ask" || return
+	expect_contains "${CLI_OUT}" "back up" "the backup path it would use" || return
+	expect_not_contains "${CLI_OUT}" "Proceed?" "--dry-run must not ask" || return
 	if [ -f "${ROOT}/var/log/update-grub" ]; then
 		fail "the fake update-grub ran under --dry-run"
 	fi
@@ -423,8 +423,8 @@ test_apply_is_idempotent() {
 	# and a prompt nobody can answer on a pipe would hang the caller.
 	cli apply
 	case_pass || return
-	expect_contains "${CLI_OUT}" "引导器无需改动" "the no-change report" || return
-	expect_not_contains "${CLI_OUT}" "确认执行" "must not ask when there is nothing to write" || return
+	expect_contains "${CLI_OUT}" "bootloader needs no change" "the no-change report" || return
+	expect_not_contains "${CLI_OUT}" "Proceed?" "must not ask when there is nothing to write" || return
 	after=$(find "${ROOT}/var/backups/a100-unlock" -type f | wc -l | tr -d '[:space:]')
 	expect_eq "${after}" "${before}" "no second backup for a no-op" || return
 	expect_eq "$(cat "${ROOT}/boot/grub/grub.cfg")" "${grub_after_cfg}" "grub.cfg unchanged" || return
@@ -468,11 +468,11 @@ test_apply_refuses_without_backend() {
 	snapshot
 	cli apply --yes
 	case_fail "apply without update-grub" || return
-	expect_contains "${CLI_OUT}" "拒绝" "a refusal" || return
+	expect_contains "${CLI_OUT}" "refusing" "a refusal" || return
 	expect_contains "${CLI_OUT}" "This installer does not modify the bootloader for you" \
 		"the manual guidance, quoted from install.sh" || return
-	expect_contains "${CLI_OUT}" "update-grub: 未找到" "it prints what the probe saw" || return
-	expect_not_contains "${CLI_OUT}" "确认执行" "it does not ask about something it refuses to do" || return
+	expect_contains "${CLI_OUT}" "update-grub: not found" "it prints what the probe saw" || return
+	expect_not_contains "${CLI_OUT}" "Proceed?" "it does not ask about something it refuses to do" || return
 	if [ -f "${ROOT}/var/log/update-grub" ]; then
 		fail "update-grub ran even though apply refused"
 	fi
@@ -489,7 +489,7 @@ test_apply_refuses_other_backends() {
 	snapshot
 	cli apply --yes
 	case_fail "apply without /etc/default/grub" || return
-	expect_contains "${CLI_OUT}" "不存在" "it names what is missing" || return
+	expect_contains "${CLI_OUT}" "absent" "it names what is missing" || return
 	tree_unchanged || return
 
 	# grub2-mkconfig next to update-grub: two backends, so nothing is written.
@@ -638,7 +638,7 @@ LSPCI
 }
 
 test_status_shows_reboot_pending() {
-	begin "status says 待重启 once the change is applied but not booted"
+	begin "status says a reboot is needed once the change is applied but not booted"
 	new_root
 	cli set --fma on --sm-reconfig off
 	case_pass || return
@@ -646,21 +646,21 @@ test_status_shows_reboot_pending() {
 	case_pass || return
 	cli status
 	case_pass || return
-	expect_contains "${CLI_OUT}" "待重启" "applied but not in this boot" || return
+	expect_contains "${CLI_OUT}" "needs a reboot" "applied but not in this boot" || return
 	expect_contains "${CLI_OUT}" "SM-RECONFIG" "the SM-RECONFIG row is present" || return
 	expect_contains "${CLI_OUT}" "fma=1" "the readback comes from the module's status line" || return
 	# SM-RECONFIG has no read-back path at all: it must stay a dash.
 	expect_contains "${CLI_OUT}" "SM-RECONFIG" "row" || return
 	local row
 	row=$(printf '%s\n' "${CLI_OUT}" | grep 'SM-RECONFIG' | head -1)
-	expect_contains "${row}" "—" "an unobservable field is a dash, not a number" || return
+	expect_contains "${row}" " - " "an unobservable field is a dash, not a number" || return
 
 	# Before apply the same switch must report that nothing was pushed.
 	new_root
 	cli set --fma on
 	cli status
 	case_pass || return
-	expect_contains "${CLI_OUT}" "配置已改，未 apply" "not applied yet"
+	expect_contains "${CLI_OUT}" "config changed, not applied" "not applied yet"
 	ok
 	end_case
 }
@@ -713,7 +713,7 @@ test_runtime_knobs_write_sysfs() {
 	expect_eq "$(cat "${ROOT}/sys/module/a100_unlock/parameters/p2p")" "Y" \
 		"p2p stayed as the module has it" || return
 	expect_contains "${CLI_OUT}" "apply" "the hint to push and reboot" || return
-	expect_contains "${CLI_OUT}" "断电" "the hint says a full power cycle"
+	expect_contains "${CLI_OUT}" "power cycle" "the hint says a full power cycle"
 	ok
 	end_case
 }
@@ -730,9 +730,9 @@ test_status_runtime_rows_do_not_cry_wolf() {
 	cli status
 	case_pass || return
 	local row
-	row=$(printf '%s\n' "${CLI_OUT}" | grep '显存频率' | head -1)
+	row=$(printf '%s\n' "${CLI_OUT}" | grep 'Memory clock' | head -1)
 	expect_contains "${row}" "✓" "unconfigured mclk at the module default is settled" || return
-	row=$(printf '%s\n' "${CLI_OUT}" | grep 'HBM 空闲NDIV' | head -1)
+	row=$(printf '%s\n' "${CLI_OUT}" | grep 'HBM idle NDIV' | head -1)
 	expect_contains "${row}" "✓" "unconfigured idle NDIV at the module default is settled" || return
 
 	# The config keeps MHz, the module keeps NDIV. Without the conversion a
@@ -741,14 +741,14 @@ test_status_runtime_rows_do_not_cry_wolf() {
 	case_pass || return
 	cli status
 	case_pass || return
-	row=$(printf '%s\n' "${CLI_OUT}" | grep '显存频率' | head -1)
+	row=$(printf '%s\n' "${CLI_OUT}" | grep 'Memory clock' | head -1)
 	expect_contains "${row}" "✓" "--mclk 1728 matches NDIV 64" || return
 
 	# A genuine mismatch is still reported, and names the live NDIV.
 	printf '56\n' >"${ROOT}/sys/module/a100_unlock/parameters/a100_mclk_ndiv"
 	cli status
 	case_pass || return
-	row=$(printf '%s\n' "${CLI_OUT}" | grep '显存频率' | head -1)
+	row=$(printf '%s\n' "${CLI_OUT}" | grep 'Memory clock' | head -1)
 	expect_contains "${row}" "⚠" "a real mismatch is still a warning" || return
 	expect_contains "${row}" "56" "the live NDIV is named"
 	ok
@@ -794,8 +794,8 @@ FAKE
 	case_pass || return
 	cli apply --yes
 	case_fail "apply whose update-grub produced no parameters" || return
-	expect_contains "${CLI_OUT}" "回读校验" "it says the readback failed" || return
-	expect_contains "${CLI_OUT}" "恢复" "it says it restored from the backup" || return
+	expect_contains "${CLI_OUT}" "readback check" "it says the readback failed" || return
+	expect_contains "${CLI_OUT}" "restoring" "it says it restored from the backup" || return
 	expect_eq "$(cat "${ROOT}/etc/default/grub")" "${before}" \
 		"/etc/default/grub is back to what it was" || return
 	local runs
@@ -826,7 +826,7 @@ test_generated_file_extra_token_only_warns() {
 	cli apply --yes
 	unset FAKE_EXTRA_LINUX
 	case_pass || return
-	expect_contains "${CLI_OUT}" "不属于本工具的" "the foreign token is named" || return
+	expect_contains "${CLI_OUT}" "does not own" "the foreign token is named" || return
 	expect_contains "$(grub_line GRUB_CMDLINE_LINUX)" "a100_unlock.ecc=2" "and the apply still stands"
 	ok
 	end_case
@@ -854,10 +854,10 @@ ${CLI_OUT}
 ------------"
 		return
 	fi
-	expect_contains "${CLI_OUT}" "verify 通过" "a conclusive pass" || return
+	expect_contains "${CLI_OUT}" "verify passed" "a conclusive pass" || return
 	expect_contains "${CLI_OUT}" "unlocked" "the transaction evidence" || return
 	expect_contains "${CLI_OUT}" "pass=8/8" "the pass count" || return
-	expect_contains "${CLI_OUT}" "模块文件在位" "the .ko exists, which is the R16b lesson" || return
+	expect_contains "${CLI_OUT}" "module file present" "the .ko exists, which is the R16b lesson" || return
 
 	# The same machine with the module file removed is a failure, not a shrug.
 	rm -f "${ROOT}/lib/modules/${KVER}/updates/dkms/a100_unlock.ko"
@@ -873,22 +873,22 @@ ${CLI_OUT}
 	case_pass || return
 	cli verify
 	case_fail "verify when this boot did not get what was applied" || return
-	expect_contains "${CLI_OUT}" "不一致" "and it says so" || return
+	expect_contains "${CLI_OUT}" "disagree" "and it says so" || return
 
 	# doctor: an unprovisioned machine reports the missing installed copies.
 	new_root
 	cli doctor
 	case_pass || return
 	expect_contains "${CLI_OUT}" "doctor" "a verdict" || return
-	expect_contains "${CLI_OUT}" "不在位" "it notices the CLI is not installed" || return
+	expect_contains "${CLI_OUT}" "is not in place" "it notices the CLI is not installed" || return
 	mkdir -p "${ROOT}/usr/sbin" "${ROOT}/usr/share/a100-unlock/lib" "${ROOT}/usr/src/a100-unlock-0.1.0"
 	cp "${CLI}" "${ROOT}/usr/sbin/a100-config"
 	cp "${LIB}" "${ROOT}/usr/share/a100-unlock/lib/a100-common.sh"
 	printf 'PACKAGE_NAME="a100-unlock"\n' >"${ROOT}/usr/src/a100-unlock-0.1.0/dkms.conf"
 	cli doctor
 	case_pass || return
-	expect_contains "${CLI_OUT}" "已安装 CLI" "it found the installed copy" || return
-	expect_not_contains "${CLI_OUT}" "不认得" "the staged tree matches the script" || return
+	expect_contains "${CLI_OUT}" "installed CLI" "it found the installed copy" || return
+	expect_not_contains "${CLI_OUT}" "does not know" "the staged tree matches the script" || return
 
 	# A wrong version staged is a hard problem: the parameter names may differ.
 	new_root
@@ -928,14 +928,14 @@ test_unprovisioned_machine_still_answers() {
 	new_root
 	rm -f "${ROOT}/sys/kernel/a100_unlock/status" "${ROOT}"/sys/module/a100_unlock/parameters/*
 	# /proc/modules stays: this machine can answer the question, and the answer
-	# is "not loaded". The "无法判断" branch needs both ${ROOT}/proc/modules and
+	# is "not loaded". The "cannot tell" branch needs both ${ROOT}/proc/modules and
 	# lsmod to be missing, and the bash:5 image ships lsmod, so that branch is
 	# known-uncovered here rather than unreachable in the code.
 	printf 'ext4 655360 1 -\n' >"${ROOT}/proc/modules"
 	cli status
 	case_pass || return
-	expect_contains "${CLI_OUT}" "—" "an unobservable readback is a dash" || return
-	expect_contains "${CLI_OUT}" "未加载" "a machine that can tell, says it is not loaded" || return
+	expect_contains "${CLI_OUT}" " - " "an unobservable readback is a dash" || return
+	expect_contains "${CLI_OUT}" "not loaded" "a machine that can tell, says it is not loaded" || return
 	cli set --mclk 1728
 	case_pass || return
 	expect_contains "${CLI_OUT}" "not loaded" "the live write said it could not land" || return
@@ -1001,7 +1001,7 @@ a100_token_count_in() {	# <file>: every a100_unlock.* token in it
 }
 
 test_boot_strip_from_a_remove_like_script() {
-	begin "remove.sh 那样 source 库：a100_boot_strip 剥离并重新生成，且没接管它的 run()"
+	begin "sourcing the library like remove.sh does: a100_boot_strip strips and regenerates without taking over run()"
 	new_root
 	cli set --fma on --ecc force --target 0000:41:00.0
 	case_pass || return
@@ -1043,8 +1043,8 @@ ${CLI_OUT}
 	expect_contains "${grub}" 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"' \
 		"the DEFAULT line is intact" || return
 	expect_eq "$(a100_token_count_in "${ROOT}/boot/grub/grub.cfg")" "0" "the regenerated file carries none of ours" || return
-	expect_contains "${CLI_OUT}" "剥离" "it says what it removed" || return
-	expect_contains "${CLI_OUT}" "备份在" "and where the safety copy went" || return
+	expect_contains "${CLI_OUT}" "stripped" "it says what it removed" || return
+	expect_contains "${CLI_OUT}" "backed up to" "and where the safety copy went" || return
 	if [ "${runs_before}" != 1 ] || [ "$(wc -l <"${ROOT}/var/log/update-grub" | tr -d '[:space:]')" != "2" ]; then
 		fail "update-grub should have run once for apply and once for the strip, got $(wc -l <"${ROOT}/var/log/update-grub")"
 	fi
@@ -1058,7 +1058,7 @@ ${CLI_OUT}
 	# rewrite, no regeneration, no extra backup.
 	run_fake_remove
 	case_pass || return
-	expect_not_contains "${CLI_OUT}" "剥离" "nothing to strip, so nothing said about stripping" || return
+	expect_not_contains "${CLI_OUT}" "stripped" "nothing to strip, so nothing said about stripping" || return
 	expect_eq "$(wc -l <"${ROOT}/var/log/update-grub" | tr -d '[:space:]')" "2" \
 		"update-grub was not run again for nothing" || return
 	expect_eq "$(find "${ROOT}/var/backups/a100-unlock" -type f | wc -l | tr -d '[:space:]')" "${now_backups}" \

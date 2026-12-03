@@ -1,7 +1,7 @@
 > 事实来源：源码 + 一轮真机实测（2026-12-03，见下方"实测记录"）。未验证项已注明。
-> **本批新增的宿主侧配置 CLI（§11）与它牵动的改动（sysfs 权限、`install.sh` 第 5 步、
-> `remove.sh` 的引导器剥离、`build-in-docker.sh` 的产物清理）尚未在目标机上跑过**
-> ——那一轮实测用的是加装 CLI 之前的安装流程；§11 只有源码与 19 个离线测试作为依据。
+> **宿主侧配置 CLI（§11）已在目标机上跑通**（2026-12-03 第二轮部署：两卡机器，Debian 13，
+> 驱动 615.71.09）：安装、`doctor`、`set --preset unlocked --targets detect`、`apply --dry-run`、
+> 非 tty 拒绝、`apply --yes`、冷启动，之后 `verify` 与 `status` 全绿。§11 记录了这一轮的实际输出。
 
 # VALIDATION — 分阶段验收清单
 
@@ -332,12 +332,27 @@ initramfs 里仍有模块 → 对应发行版的 drop-in 未被 remove.sh 清掉
 
 ## 11. 配置 CLI 的验证
 
-> **状态：已实现并通过 19 个离线测试，尚未在目标机验证。**
-> 目标机（Debian 13 / 6.12.118 / 驱动 615.71.09）上跑过的是加装 CLI 之前的安装流程。
-> 下面这一节写的是"应该看到什么"，那 19 个 case 跑在 `A100_ROOT` 假根目录里，
-> `update-grub` 与 `lspci` 都是桩——所以真机第一次跑之前，把这一节按**待验证**对待，
-> 尤其是所有涉及真实 `update-grub`、真实 `/boot/grub/grub.cfg` 生成物、
-> 真实 sysfs 权限和交互式提问本身的行为。
+> **状态：20 个离线测试全绿，并已在目标机（两卡，Debian 13 / 6.12.118 / 驱动 615.71.09）
+> 上完整跑过一轮。**
+> 下面这一节写的是"应该看到什么"；离线那 20 个 case 跑在 `A100_ROOT` 假根目录里
+> （`update-grub` 与 `lspci` 是桩），真机这一轮补上了它们覆盖不到的部分：真实
+> `update-grub`、真实 `/boot/grub/grub.cfg` 生成物、真实 sysfs 权限，以及一次冷启动。
+> 交互式提问本身仍未验证（真机验证走的是非 tty 拒绝 + `--yes` 两条路径）。
+>
+> 目标机实测结果（2026-12-03）：
+>
+> - `doctor` 全绿，后端确认为 `/etc/default/grub + /usr/sbin/update-grub`。
+> - `set --preset unlocked --targets detect` 报 `detected 2 card(s) with 10de:20b5:
+>   0000:41:00.0,0000:81:00.0`，配置文件写入 5 个键。
+> - `apply --dry-run` 的 diff 与预期逐字一致；无 `--yes` 且非 tty 时拒绝并 exit 1，文件未动。
+> - `apply --yes` 写入后 `/proc/cmdline` 五个参数齐全，`grub.cfg` token 齐全，
+>   备份 `grub.20261203T135220Z`，`/etc/default/grub` 仍为 `644 root:root`。
+> - 冷启动后：`pass=66/66`（`sm_reconfig=1` 的正确条数）、两卡 `unlocked`（2.2 s / 3.1 s，
+>   均早于 nvidia 的 5.6 s）、五个冷启动参数在 sysfs 为 `-r--r--r--`、三个运行期为 `-rw-r--r--`、
+>   `verify` 与 `status` 全绿。
+> - 期间修掉三个真机才暴露的缺陷：`status` 对未配置运行期键的假警报、`cmd | grep -q` 在
+>   `pipefail` 下把"存在"读成"不存在"（让 `verify` 误报 initramfs 缺模块）、以及被前者
+>   掩盖的 `runtime layer` 误报警告。
 > 命令语义、键表与误用后果在 [CONFIG.md](CONFIG.md)；这一节只讲验收。
 
 ### 11a. 装机后先跑 doctor（只读，不需要 root）
@@ -443,7 +458,7 @@ initramfs 里仍有模块 → 对应发行版的 drop-in 未被 remove.sh 清掉
 docker run --rm -v "$PWD":/w -w /w bash:5 bash packaging/tests/test-a100-config.sh
 ```
 
-- [ ] 结尾 `19 passed, 0 failed`。这 19 个 case 覆盖：preset 只写四个冷启动键、`--dry-run`
+- [ ] 结尾 `20 passed, 0 failed`。这 20 个 case 覆盖：preset 只写四个冷启动键、`--dry-run`
       什么都不写、`apply` 保留用户自己的参数、幂等、剔除配置文件不再要求的 token、
       无后端/多后端时拒绝、非 tty 且无 `--yes` 时拒绝、非法值写盘前被拒、`detect` 只写完整 BDF、
       `status` 报"待重启"、运行期键立刻落 sysfs 并遵守 `--once`、回读不符时恢复备份、

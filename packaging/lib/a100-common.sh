@@ -1255,17 +1255,17 @@ a100_readback_check() {
 		got=$(a100_token_value_for_param "${name}" ${observed[@]+"${observed[@]}"})
 		if [ -z "${wanted}" ]; then
 			if [ -n "${got}" ]; then
-				printf '  ✗ %s%s=%s 没有被配置要求，却出现在 %s 里\n' \
+				printf '  ✗ %s%s=%s was not asked for by the config, yet appears in %s\n' \
 					"${A100_TOKEN_PREFIX}" "${name}" "${got}" "${A100_GRUB_CFG}"
 				problems=1
 			fi
 			continue
 		fi
 		if [ -z "${got}" ]; then
-			printf '  ✗ %s 缺失：期望 %s%s=%s\n' "${name}" "${A100_TOKEN_PREFIX}" "${name}" "${wanted}"
+			printf '  ✗ %s missing: expected %s%s=%s\n' "${name}" "${A100_TOKEN_PREFIX}" "${name}" "${wanted}"
 			problems=1
 		elif [ "${got}" != "${wanted}" ]; then
-			printf '  ✗ %s 值不对：期望 %s，读到 %s\n' "${name}" "${wanted}" "${got}"
+			printf '  ✗ %s has the wrong value: expected %s, read %s\n' "${name}" "${wanted}" "${got}"
 			problems=1
 		fi
 	done
@@ -1280,7 +1280,7 @@ a100_readback_check() {
 			[ "${name}" = "${unmanaged}" ] && managed=1
 		done
 		if [ "${managed}" != 1 ]; then
-			a100_warn "${A100_GRUB_CFG} 里有不属于本工具的 ${t}；它来自别处（例如 /etc/grub.d/40_custom），本工具不与之争抢"
+			a100_warn "${A100_GRUB_CFG} carries ${t}, which this tool does not own; it comes from elsewhere (for example /etc/grub.d/40_custom) and this tool will not fight it"
 		fi
 	done
 
@@ -1320,16 +1320,16 @@ a100_grub_commit() {
 		# way this sequence could still brick a machine.
 		a100_restore_grub "${A100_LAST_BACKUP}"
 		a100_run "${A100_BACKEND_TOOL}" \
-			|| a100_warn "${A100_GRUB_FILE} 已回到原来的内容，但 ${A100_GRUB_CFG} 可能和它不一致，请手工重跑 ${A100_BACKEND_TOOL}"
+			|| a100_warn "${A100_GRUB_FILE} is back to its original content, but ${A100_GRUB_CFG} may no longer match it; re-run ${A100_BACKEND_TOOL} by hand"
 		return 1
 	fi
 
 	A100_COMMIT_STAGE="readback"
 	if ! a100_readback_check "$@"; then
-		a100_warn "回读校验不通过；从备份恢复并重新执行 ${A100_BACKEND_TOOL}"
+		a100_warn "readback check failed; restoring from the backup and re-running ${A100_BACKEND_TOOL}"
 		a100_restore_grub "${A100_LAST_BACKUP}"
 		a100_run "${A100_BACKEND_TOOL}" \
-			|| a100_warn "${A100_GRUB_FILE} 已回到原来的内容，但引导配置可能和它不一致，请手工重跑 update-grub"
+			|| a100_warn "${A100_GRUB_FILE} is back to its original content, but the generated boot configuration may no longer match it; re-run update-grub by hand"
 		return 1
 	fi
 
@@ -1355,13 +1355,13 @@ a100_boot_strip() {
 	A100_COMMIT_STAGE=""
 
 	if ! a100_grub_generator_probe; then
-		a100_warn "拒绝剥离 ${A100_TOKEN_PREFIX}* 参数：引导器后端不受支持"
-		a100_warn "  这一步只支持「有 ${A100_GRUB_FILE} 且有 update-grub」这一种后端；其它情况请手工删除这些参数后自己重新生成引导配置"
+		a100_warn "refusing to strip ${A100_TOKEN_PREFIX}* parameters: unsupported bootloader backend"
+		a100_warn "  this step only supports one backend: ${A100_GRUB_FILE} plus update-grub. In any other setup, delete the parameters by hand and regenerate the boot configuration yourself"
 		return 1
 	fi
 
 	grub_render "${A100_GRUB_FILE}" || {
-		a100_warn "不能安全改写 ${A100_GRUB_FILE}：${A100_GRUB_TARGET_VAR} 这一行是本工具不敢自动改的写法，请手工删除 ${A100_TOKEN_PREFIX}* 参数"
+		a100_warn "cannot safely rewrite ${A100_GRUB_FILE}: the ${A100_GRUB_TARGET_VAR} line is written in a way this tool will not edit automatically; delete the ${A100_TOKEN_PREFIX}* parameters by hand"
 		return 1
 	}
 
@@ -1373,7 +1373,7 @@ a100_boot_strip() {
 
 	local s
 	for s in ${A100_STRIPPED_TOKENS[@]+"${A100_STRIPPED_TOKENS[@]}"}; do
-		a100_note "剥离 ${s%%:*} ${s#*:}"
+		a100_note "stripping ${s%%:*} ${s#*:}"
 	done
 
 	local -a expect_none=()
@@ -1395,6 +1395,6 @@ a100_boot_strip() {
 		return 1
 	fi
 
-	a100_note "已从 ${A100_GRUB_FILE} 剥离，${A100_BACKEND_TOOL} 已重新生成 ${A100_GRUB_CFG}；原文件备份在 ${A100_LAST_BACKUP}"
+	a100_note "stripped from ${A100_GRUB_FILE} and ${A100_BACKEND_TOOL} regenerated ${A100_GRUB_CFG}; the original was backed up to ${A100_LAST_BACKUP}"
 	return 0
 }

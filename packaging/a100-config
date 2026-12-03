@@ -172,7 +172,7 @@ dash_or() {
 	if [ -n "${1:-}" ]; then
 		printf '%s\n' "$1"
 	else
-		printf '%s\n' "${2:-—}"
+		printf '%s\n' "${2:--}"
 	fi
 }
 
@@ -362,12 +362,12 @@ cmd_set() {
 		fi
 		local n
 		n=$(printf '%s\n' "${detected}" | tr ',' '\n' | wc -l | tr -d '[:space:]')
-		note "检测到 ${n} 张 ${A100_PCI_ID}：${detected}"
+		note "detected ${n} card(s) with ${A100_PCI_ID}: ${detected}"
 		pending_add TARGETS "${detected}"
 		;;
 	clear)
 		pending_delete TARGETS
-		note "目标清单已清空：模块加载后保持 inert（不点名任何卡）"
+		note "target list cleared: the module stays inert after loading and names no card"
 		;;
 	'')
 		if [ ${#targets[@]} -gt 0 ]; then
@@ -394,26 +394,26 @@ cmd_set() {
 		local p
 		for p in "${PENDING_PAIRS[@]}"; do
 			[ -n "${p}" ] || continue
-			note "配置: ${A100_CONFIG_PREFIX}${p%%=*}=${p#*=}"
+			note "config: ${A100_CONFIG_PREFIX}${p%%=*}=${p#=*}"
 		done
 	fi
 	local d
 	for d in "${PENDING_DELS[@]:-}"; do
-		[ -n "${d}" ] && note "配置: 删除 ${A100_CONFIG_PREFIX}${d}（回到模块默认）"
+		[ -n "${d}" ] && note "config: removing ${A100_CONFIG_PREFIX}${d} (back to the module default)"
 	done
 
 	apply_pending_live "${once}"
 
 	if [ "${PENDING_COLD}" = 1 ] && [ "${once}" != 1 ]; then
-		printf '\n冷启动开关在模块 init 时只读一次：改动只写进了 %s\n' "${A100_CONFIG_FILE}"
-		note "生效需要 '${A100_CLI} apply'，然后一次**完整断电**重启（不是驱动重载，也不一定是热重启）"
-		note "PLM 覆盖只在卡还处于 nvidia 冷启动前的状态时才被接受（docs/RISKS.md R10）"
+		printf '\ncold-boot switches are read once, at module init: the change went into %s only\n' "${A100_CONFIG_FILE}"
+		note "to take effect run '${A100_CLI} apply', then do a full power cycle (a driver reload will not do, and neither will a warm reboot for certain)"
+		note "the PLM overrides are only accepted while the card is still in its pre-nvidia cold-boot state (docs/RISKS.md R10)"
 	fi
 	if [ "${PENDING_RUNTIME}" = 1 ]; then
 		if [ "${once}" = 1 ]; then
-			note "只改了运行期值（--once），配置文件未变；重启后回到配置文件的状态"
+			note "runtime value only (--once): the config file is untouched and a reboot returns to what it says"
 		else
-			note "运行期开关已立即写入 sysfs，并持久化到配置文件"
+			note "runtime knobs are live in sysfs right now and were saved to the config file"
 		fi
 	fi
 }
@@ -470,7 +470,7 @@ apply_preset() {
 		pending_add P2P on
 		pending_add ECC force
 		note "preset unlocked: fma=on sm_reconfig=on p2p=on ecc=force"
-		note "显存频率和 HBM 空闲降频是实验档位，不在 preset 里；需要时显式使用 --mclk / --hbm-idle"
+		note "memory clock and HBM idle downclocking are experimental and not part of the preset; ask for them explicitly with --mclk / --hbm-idle"
 		;;
 	*)
 		die "unknown preset: $1 (only 'unlocked' exists)"
@@ -490,7 +490,7 @@ apply_pending_live() {
 		f="${A100_PARAM_DIR}/${param}"
 		if [ "${DRY_RUN}" = 1 ]; then
 			write_sysfs_param "${param}" "${value}"
-			note "运行期: ${A100_CONFIG_PREFIX}${key} -> ${param}=${value}"
+			note "runtime: ${A100_CONFIG_PREFIX}${key} -> ${param}=${value}"
 			continue
 		fi
 		if [ ! -f "${f}" ]; then
@@ -508,7 +508,7 @@ apply_pending_live() {
 		if [ "${key}" = MCLK_MHZ ] && [ "${value}" != 0 ]; then
 			shown="${value} (NDIV ${value}, $(( A100_REF_CLK_MHZ * value / A100_PLL_MDIV / A100_PLL_PLDIV )) MHz)"
 		fi
-		note "运行期: ${f} <- ${shown}"
+		note "runtime: ${f} <- ${shown}"
 	done
 	[ "${wrote}" = 1 ] && [ "${DRY_RUN}" != 1 ] && require_privilege set
 	return 0
@@ -532,7 +532,7 @@ cmd_unset() {
 	require_privilege unset
 
 	if [ ! -f "${A100_CONFIG_FILE}" ]; then
-		note "${A100_CONFIG_FILE} 不存在，没有可删除的键"
+		note "${A100_CONFIG_FILE} does not exist; there is nothing to delete"
 		return 0
 	fi
 
@@ -545,7 +545,7 @@ cmd_unset() {
 
 	local d
 	for d in "${PENDING_DELS[@]}"; do
-		note "配置: 删除 ${A100_CONFIG_PREFIX}${d}（回到模块默认）"
+		note "config: removing ${A100_CONFIG_PREFIX}${d} (back to the module default)"
 	done
 
 	local had_runtime=0
@@ -553,10 +553,10 @@ cmd_unset() {
 		a100_key_is_runtime "${d}" && had_runtime=1
 	done
 	if [ "${had_runtime}" = 1 ]; then
-		note "unset 只动配置文件；运行期已经写进 sysfs 的值不会因此回退，用 --<选项> default 复位它"
+		note "unset only touches the config file; a value already written to sysfs stays as it is - reset it with --<option> default"
 	fi
 	if [ "${PENDING_COLD}" = 1 ]; then
-		note "冷启动开关：删除的键需要 '${A100_CLI} apply' 加一次完整断电重启才从内核命令行消失"
+		note "cold-boot switches: the deleted keys leave the kernel command line only after '${A100_CLI} apply' and a full power cycle"
 	fi
 	return 0
 }
@@ -569,15 +569,15 @@ status_label() {
 	SM_RECONFIG)   printf 'SM-RECONFIG\n' ;;
 	P2P)           printf 'P2P\n' ;;
 	ECC)           printf 'ECC\n' ;;
-	MCLK_MHZ)      printf '显存频率\n' ;;
-	HBM_IDLE_MS)   printf 'HBM 空闲超时\n' ;;
-	HBM_IDLE_NDIV) printf 'HBM 空闲NDIV\n' ;;
+	MCLK_MHZ)      printf 'Memory clock\n' ;;
+	HBM_IDLE_MS)   printf 'HBM idle timeout\n' ;;
+	HBM_IDLE_NDIV) printf 'HBM idle NDIV\n' ;;
 	*)             printf '%s\n' "$1" ;;
 	esac
 }
 
 # Hardware readback per key, from the module's own sysfs files and the existing
-# dmesg lines. A field the module does not expose prints "—": the SM-RECONFIG
+# dmesg lines. A field the module does not expose prints "-": the SM-RECONFIG
 # overrides in particular have no read-back path at all.
 status_readback() {
 	local key=$1 value=""
@@ -688,15 +688,15 @@ cmd_status() {
 	kernel=${A100_KERNEL_RELEASE}
 
 	printf '%s %s\n' "${A100_CLI}" "${version}"
-	printf '  内核            %s\n' "${kernel}"
-	printf '  配置文件        %s%s\n' "${A100_CONFIG_FILE}" "$([ -f "${A100_CONFIG_FILE}" ] || printf '（不存在，全部跟随模块默认）')"
-	printf '  引导器文件      %s%s\n' "${A100_GRUB_FILE}" "$([ -f "${A100_GRUB_FILE}" ] || printf '（不存在）')"
+	printf '  kernel          %s\n' "${kernel}"
+	printf '  config file     %s%s\n' "${A100_CONFIG_FILE}" "$([ -f "${A100_CONFIG_FILE}" ] || printf ' (absent: everything follows the module default)')"
+	printf '  bootloader file %s%s\n' "${A100_GRUB_FILE}" "$([ -f "${A100_GRUB_FILE}" ] || printf ' (absent)')"
 	local loaded
 	loaded=$(query_module_loaded)
-	printf '  模块            %s\n' "$(case ${loaded} in
-		yes) printf '已加载' ;;
-		no) printf '未加载' ;;
-		*) printf '无法判断（本机没有 lsmod 也没有 %s）' "${A100_PROC_MODULES}" ;;
+	printf '  module          %s\n' "$(case ${loaded} in
+		yes) printf 'loaded' ;;
+		no) printf 'not loaded' ;;
+		*) printf 'unknown (no lsmod and no %s here)' "${A100_PROC_MODULES}" ;;
 		esac)"
 
 	# A token still sitting in GRUB_CMDLINE_LINUX_DEFAULT is one apply would drop;
@@ -709,12 +709,12 @@ cmd_status() {
 		done < <(grub_our_tokens_in_var "${A100_GRUB_FILE}" "${A100_GRUB_DEFAULT_VAR}")
 	fi
 	if [ ${#strays[@]} -gt 0 ]; then
-		warn "${A100_GRUB_DEFAULT_VAR} 里还留着 ${strays[*]}；apply 会把它们剔除"
+		warn "${A100_GRUB_DEFAULT_VAR} still carries ${strays[*]}; apply will strip them"
 	fi
 
 	echo
-	printf '%-14s %-24s %-24s %-28s %s\n' "开关" "配置值" "本次启动" "硬件/读回" "状态"
-	printf '%-14s %-24s %-24s %-28s %s\n' "----" "------" "--------" "--------" "----"
+	printf '%-17s %-24s %-24s %-28s %s\n' "SWITCH" "CONFIG" "THIS BOOT" "HARDWARE" "STATE"
+	printf '%-17s %-24s %-24s %-28s %s\n' "----" "------" "--------" "--------" "----"
 
 	local key cfgv bootv grubv livev readback state pending_note=0
 	for key in "${A100_KEYS[@]}"; do
@@ -739,11 +739,11 @@ cmd_status() {
 			state=$(status_state_cold "${key}" "${cfgv}" "${bootv}")
 		fi
 
-		printf '%-14s %-24s %-24s %-28s %s\n' \
+		printf '%-17s %-24s %-24s %-28s %s\n' \
 			"$(status_label "${key}")" \
-			"$(dash_or "${cfgv}" '—(默认)')" \
-			"$(dash_or "${bootv}" '—')" \
-			"$(dash_or "${readback}" '—')" \
+			"$(dash_or "${cfgv}" '(default)')" \
+			"$(dash_or "${bootv}" '-')" \
+			"$(dash_or "${readback}" '-')" \
 			"${state}"
 		[[ ${state} == ⚠* ]] && pending_note=1
 	done
@@ -751,15 +751,15 @@ cmd_status() {
 	if [ "${pending_note}" = 1 ]; then
 		echo
 		if [ "${DRY_RUN}" = 1 ]; then
-			note "有配置与本次启动不一致（--dry-run：只显示，不动任何东西）"
+			note "the config and this boot disagree (--dry-run: shown only, nothing is touched)"
 		else
-			note "下一步：'${A100_CLI} apply' 写入引导器，然后一次**完整断电**重启"
+			note "next: '${A100_CLI} apply' writes the bootloader, then do a full power cycle"
 		fi
 	fi
 
 	if ! cfg_get TARGETS >/dev/null; then
 		echo
-		note "没有配置 TARGETS：模块即使加载也不点名任何卡，保持 inert"
+		note "no TARGETS configured: even loaded, the module names no card and stays inert"
 	fi
 	return 0
 }
@@ -769,7 +769,7 @@ cmd_status() {
 status_state_cold() {
 	local key=$1 cfgv=$2 bootv=$3
 	if [ -z "${cfgv}" ] && [ -z "${bootv}" ]; then
-		printf '✓ 默认\n'
+		printf '✓ default\n'
 		return 0
 	fi
 	if [ -n "${cfgv}" ] && [ "${cfgv}" = "${bootv}" ]; then
@@ -777,15 +777,15 @@ status_state_cold() {
 		return 0
 	fi
 	if [ -z "${cfgv}" ] && [ -n "${bootv}" ]; then
-		printf '⚠ 本次启动带参数，配置里没有\n'
+		printf '⚠ in this boot, not in config\n'
 		return 0
 	fi
 	local grubv
 	grubv=$(value_seen_in_grub "${A100_GRUB_FILE}" "${key}" || true)
 	if [ -n "${grubv}" ] && [ "${grubv}" = "${cfgv}" ]; then
-		printf '⚠ 已 apply，待重启\n'
+		printf '⚠ applied, needs a reboot\n'
 	else
-		printf '⚠ 配置已改，未 apply\n'
+		printf '⚠ config changed, not applied\n'
 	fi
 }
 
@@ -795,9 +795,9 @@ status_state_runtime() {
 
 	if [ -z "${livev}" ]; then
 		if [ -z "${cfgv}" ]; then
-			printf '✓ 默认\n'
+			printf '✓ default\n'
 		else
-			printf '⚠ 模块未加载，待下次启动\n'
+			printf '⚠ module not loaded, next boot\n'
 		fi
 		return 0
 	fi
@@ -810,7 +810,7 @@ status_state_runtime() {
 	# value_seen_in_module_param renders NDIV back into MHz.
 	if [ -z "${cfgv}" ]; then
 		want=$(a100_runtime_default "${key}") || return 1
-		want_label='默认'
+		want_label='default'
 	else
 		want=${cfgv}
 		want_label=${cfgv}
@@ -818,13 +818,13 @@ status_state_runtime() {
 
 	if [ "${livev}" = "${want}" ]; then
 		if [ -z "${cfgv}" ]; then
-			printf '✓ 默认\n'
+			printf '✓ default\n'
 		else
 			printf '✓\n'
 		fi
 		return 0
 	fi
-	printf '⚠ 运行期值(%s)与配置(%s)不一致\n' "${livev}" "${want_label}"
+	printf '⚠ runtime value (%s) differs from config (%s)\n' "${livev}" "${want_label}"
 }
 
 # --------------------------------------------------------------------- apply
@@ -843,9 +843,9 @@ detect_backend() {
 
 	if [ -f "${A100_GRUB_FILE}" ]; then
 		have_default=1
-		BACKEND_SEEN+=("${A100_GRUB_FILE}: 存在")
+		BACKEND_SEEN+=("${A100_GRUB_FILE}: present")
 	else
-		BACKEND_SEEN+=("${A100_GRUB_FILE}: 不存在")
+		BACKEND_SEEN+=("${A100_GRUB_FILE}: absent")
 	fi
 	local update_path="" grub2_path=""
 	if update_path=$(a100_find_update_grub); then
@@ -853,14 +853,14 @@ detect_backend() {
 		BACKEND_SEEN+=("update-grub: ${update_path}")
 	else
 		have_update=0
-		BACKEND_SEEN+=("update-grub: 未找到（/usr/sbin 也不在则说明没装 grub2-common）")
+		BACKEND_SEEN+=("update-grub: not found (absent from /usr/sbin too, so grub2-common is probably not installed)")
 	fi
 	if grub2_path=$(command -v grub2-mkconfig 2>/dev/null); then
 		have_grub2=1
-		BACKEND_SEEN+=("grub2-mkconfig: ${grub2_path}（Fedora/RHEL 的后端，本工具不写）")
+		BACKEND_SEEN+=("grub2-mkconfig: ${grub2_path} (the Fedora/RHEL backend; this tool does not write it)")
 	else
 		have_grub2=0
-		BACKEND_SEEN+=("grub2-mkconfig: 未找到")
+		BACKEND_SEEN+=("grub2-mkconfig: not found")
 	fi
 	have_sysboot=0
 	if [ -d "${A100_ROOT}/boot/loader/entries" ]; then
@@ -872,7 +872,7 @@ detect_backend() {
 		done
 		if [ "${n}" -gt 0 ]; then
 			have_sysboot=1
-			BACKEND_SEEN+=("systemd-boot: ${n} 个条目在 ${A100_ROOT}/boot/loader/entries")
+			BACKEND_SEEN+=("systemd-boot: ${n} entries under ${A100_ROOT}/boot/loader/entries")
 		fi
 	fi
 
@@ -887,19 +887,19 @@ detect_backend() {
 
 refuse_backend() {
 	local reason=$1
-	warn "拒绝修改引导器：${reason}"
-	echo "  探测到的环境："
+	warn "refusing to modify the bootloader: ${reason}"
+	echo "  what was probed:"
 	local s
 	for s in "${BACKEND_SEEN[@]}"; do
 		note "- ${s}"
 	done
 	echo
-	echo "  本工具只支持'有 /etc/default/grub 且有 update-grub'这一种后端，其它情况请手工修改。"
-	echo "  手工修改的指引原文（出自 packaging/install.sh）："
+	echo "  this tool only writes one backend: /etc/default/grub plus update-grub. Anything else has to be edited by hand."
+	echo "  the hand-edit instructions verbatim (from packaging/install.sh):"
 	echo
 	grub_manual_guidance
 	echo
-	note "也可以先把配置写好，等引导器就位后再运行 '${A100_CLI} apply'：${A100_CONFIG_FILE}"
+	note "you can still write the config now and run '${A100_CLI} apply' once the bootloader is in place: ${A100_CONFIG_FILE}"
 	return 0
 }
 
@@ -918,7 +918,7 @@ cmd_apply() {
 
 	# 2. bootloader backend
 	if ! detect_backend; then
-		refuse_backend "只有 /etc/default/grub + update-grub 这一种后端是本工具敢写的"
+		refuse_backend "the only backend this tool will write is /etc/default/grub + update-grub"
 		exit 1
 	fi
 
@@ -937,10 +937,10 @@ cmd_apply() {
 	done < <(grub_our_tokens_in_var "${A100_GRUB_FILE}" "${A100_GRUB_TARGET_VAR}")
 
 	if [ "${A100_GRUB_CHANGED}" != 1 ]; then
-		step "引导器无需改动"
-		note "${A100_GRUB_FILE} 的 ${A100_GRUB_TARGET_VAR} 已经和 ${A100_CONFIG_FILE} 一致"
+		step "bootloader needs no change"
+		note "${A100_GRUB_FILE} ${A100_GRUB_TARGET_VAR} already matches ${A100_CONFIG_FILE}"
 		if [ ${#APPLY_EXPECTED[@]} -eq 0 ]; then
-			note "当前配置不产生任何 ${A100_TOKEN_PREFIX}* 参数（模块跟随默认，inert）"
+			note "this config produces no ${A100_TOKEN_PREFIX}* parameters at all (the module follows its defaults, inert)"
 		fi
 		return 0
 	fi
@@ -950,15 +950,15 @@ cmd_apply() {
 	# 4. what will run, and where the safety copy goes
 	local backup
 	backup=$(a100_backup_path)
-	step "将要执行"
-	note "备份  ${A100_GRUB_FILE} -> ${backup}"
-	note "写入  ${A100_GRUB_FILE}（临时文件 + mv 原子替换，保持权限与属主）"
-	note "执行  ${BACKEND_TOOL}（后端 ${BACKEND}）"
+	step "about to run"
+	note "back up  ${A100_GRUB_FILE} -> ${backup}"
+	note "write    ${A100_GRUB_FILE} (temp file + atomic mv, permissions and ownership preserved)"
+	note "run      ${BACKEND_TOOL} (backend: ${BACKEND})"
 
 	# 5. approval. --dry-run stops here without asking; a non-terminal stdin
 	# without --yes stops too, because a prompt nobody can answer would hang.
 	if [ "${DRY_RUN}" = 1 ]; then
-		step "dry-run：没有写入任何文件，也没有执行 ${BACKEND_TOOL}"
+		step "dry-run: no file was written and ${BACKEND_TOOL} was not run"
 		return 0
 	fi
 	require_privilege apply
@@ -967,13 +967,13 @@ cmd_apply() {
 			die "not a terminal; pass --yes"
 		fi
 		echo
-		echo "  即将修改的内容："
+		echo "  what would change:"
 		note "before: ${A100_GRUB_TARGET_VAR}=\"${A100_GRUB_BEFORE}\""
 		note "after : ${A100_GRUB_TARGET_VAR}=\"${A100_GRUB_AFTER}\""
-		note "备份:   ${backup}"
-		note "将执行: ${BACKEND_TOOL}"
+		note "backup: ${backup}"
+		note "will run: ${BACKEND_TOOL}"
 		echo
-		printf '  写错会导致下次无法启动。确认执行？[y/N] '
+		printf '  A wrong entry here can leave the machine unbootable. Proceed? [y/N] '
 		local answer
 		read -r answer
 		case ${answer:-n} in
@@ -1011,19 +1011,19 @@ cmd_apply() {
 	local pending
 	pending=$(compare_with_cmdline)
 	if [ "${pending}" = 1 ]; then
-		step "已写入引导器，但本次启动还看不到这些参数"
-		note "需要重启才生效。冷启动开关（targets/fma/sm_reconfig/p2p/ecc）请用**完整断电**重启："
-		note "PLM 覆盖只在卡还处于 nvidia 冷启动前的状态时才被接受，热重启或驱动重载可能保留旧状态（docs/RISKS.md R10）"
-		note "重启后用 '${A100_CLI} verify' 确认事务真的跑过了"
+		step "written to the bootloader, but this boot does not show these parameters"
+		note "a reboot is needed. For the cold-boot switches (targets/fma/sm_reconfig/p2p/ecc) do a full power cycle:"
+		note "the PLM overrides are only accepted while the card is still in its pre-nvidia cold-boot state; a warm reboot or a driver reload can keep the old state (docs/RISKS.md R10)"
+		note "after the reboot, run '${A100_CLI} verify' to confirm the transaction really ran"
 	else
-		step "已写入引导器，本次启动的命令行已一致"
-		note "运行期开关（mclk / hbm_idle）不需要重启；冷启动开关仍然建议核对一次 '${A100_CLI} verify'"
+		step "written to the bootloader; this boot's command line already matches"
+		note "runtime knobs (mclk / hbm_idle) need no reboot; the cold-boot switches are still worth one '${A100_CLI} verify'"
 	fi
 	return 0
 }
 
 print_grub_diff() {
-	step "将要改变 ${A100_GRUB_FILE}"
+	step "about to change ${A100_GRUB_FILE}"
 	local -a added=()
 	local i seen is_new
 	for i in ${APPLY_EXPECTED[@]+"${APPLY_EXPECTED[@]}"}; do
@@ -1035,29 +1035,29 @@ print_grub_diff() {
 	done
 
 	note "${A100_GRUB_TARGET_VAR}"
-	note "  before: ${A100_GRUB_TARGET_VAR}=\"${A100_GRUB_BEFORE:-（无）}\""
+	note "  before: ${A100_GRUB_TARGET_VAR}=\"${A100_GRUB_BEFORE:-(empty)}\""
 	note "  after : ${A100_GRUB_TARGET_VAR}=\"${A100_GRUB_AFTER}\""
 	if [ ${#added[@]} -gt 0 ]; then
-		note "新增 token:"
+		note "added tokens:"
 		local a
 		for a in "${added[@]}"; do
 			note "  + ${a}"
 		done
 	fi
 	if [ ${#A100_STRIPPED_TOKENS[@]} -gt 0 ]; then
-		note "剔除的 ${A100_TOKEN_PREFIX}* token（前缀是本工具的所有权标记）:"
+		note "removing ${A100_TOKEN_PREFIX}* tokens (the prefix is this tool's ownership mark):"
 		local s
 		for s in "${A100_STRIPPED_TOKENS[@]}"; do
 			note "  - ${s%%:*} ${s#*:}"
 		done
 		if printf '%s\n' "${A100_STRIPPED_TOKENS[@]}" | grep -q "^${A100_GRUB_DEFAULT_VAR}:"; then
-			note "  （${A100_GRUB_DEFAULT_VAR} 里的这些参数会被一并删除：下发通道只有 ${A100_GRUB_TARGET_VAR}）"
-			note "  before: ${A100_GRUB_DEFAULT_VAR}=\"${A100_GRUB_BEFORE_DEFAULT:-（无）}\""
+			note "  (these also go from ${A100_GRUB_DEFAULT_VAR}: ${A100_GRUB_TARGET_VAR} is the only channel this tool writes)"
+			note "  before: ${A100_GRUB_DEFAULT_VAR}=\"${A100_GRUB_BEFORE_DEFAULT:-(empty)}\""
 			note "  after : ${A100_GRUB_DEFAULT_VAR}=\"${A100_GRUB_AFTER_DEFAULT}\""
 		fi
 	fi
 	if [ ${#APPLY_EXPECTED[@]} -eq 0 ]; then
-		note "当前配置不产生任何 ${A100_TOKEN_PREFIX}* 参数：这里只删除残留，模块将跟随默认（inert）"
+		note "this config produces no ${A100_TOKEN_PREFIX}* parameters: only leftovers get removed and the module falls back to its defaults (inert)"
 	fi
 }
 
@@ -1106,7 +1106,7 @@ cmd_verify() {
 	cfg_load
 	REPORT_FAILS=0
 	REPORT_WARNS=0
-	step "开机自检"
+	step "boot check"
 
 	local -a expected=()
 	local token
@@ -1127,15 +1127,15 @@ cmd_verify() {
 	local loaded
 	loaded=$(query_module_loaded)
 	case ${loaded} in
-	yes)   r_ok "${A100_MODULE} 已加载" ;;
+	yes)   r_ok "${A100_MODULE} is loaded" ;;
 	no)
 		if [ "${armed}" = 1 ]; then
-			r_fail "${A100_MODULE} 未加载，但配置要求解锁（docs/RISKS.md R16）"
+			r_fail "${A100_MODULE} is not loaded, but the config asks for the unlock (docs/RISKS.md R16)"
 		else
-			r_warn "${A100_MODULE} 未加载；配置也没有点名任何卡，这是 inert 状态"
+			r_warn "${A100_MODULE} is not loaded, and the config names no card, so this is the inert state"
 		fi
 		;;
-	*)     r_warn "无法判断 ${A100_MODULE} 是否加载（没有 ${A100_PROC_MODULES}，也没有 lsmod）" ;;
+	*)     r_warn "cannot tell whether ${A100_MODULE} is loaded (no ${A100_PROC_MODULES} and no lsmod)" ;;
 	esac
 
 	local module_file=""
@@ -1144,20 +1144,20 @@ cmd_verify() {
 		[ -f "${f}" ] && module_file=${f}
 	done
 	if [ -n "${module_file}" ]; then
-		r_ok "模块文件在位: ${module_file##*/}"
-		[ "${module_file##*.}" = xz ] && r_warn "只有压缩过的 .ko.xz：某些内核会拒绝加载它（docs/RISKS.md R16a），unxz 之后记得 depmod 并重建 initramfs"
+		r_ok "module file present: ${module_file##*/}"
+		[ "${module_file##*.}" = xz ] && r_warn "only a compressed .ko.xz is present: some kernels refuse to load it (docs/RISKS.md R16a); after unxz remember depmod and a rebuild of the initramfs"
 	elif [ "${armed}" = 1 ]; then
-		r_fail "${A100_MODULE_DIR} 里没有 ${A100_MODULE}.ko：dkms 的记录可能和文件系统脱节（docs/RISKS.md R16b）"
+		r_fail "${A100_MODULE_DIR} has no ${A100_MODULE}.ko: the dkms record may have drifted from the filesystem (docs/RISKS.md R16b)"
 	else
-		r_warn "${A100_MODULE_DIR} 里没有 ${A100_MODULE}.ko"
+		r_warn "${A100_MODULE_DIR} has no ${A100_MODULE}.ko"
 	fi
 	if [ "${armed}" = 1 ] && command -v dkms >/dev/null 2>&1; then
 		local dkms_out
 		dkms_out=$(dkms status 2>/dev/null || true)
 		if a100_output_has_line "${dkms_out}" "${A100_PKG}/"; then
-			r_ok "dkms 认得 ${A100_PKG}"
+			r_ok "dkms knows ${A100_PKG}"
 		else
-			r_warn "dkms status 里没有 ${A100_PKG}，模块是手工放进去的？"
+			r_warn "dkms status does not list ${A100_PKG}; was the module placed there by hand?"
 		fi
 	fi
 
@@ -1167,14 +1167,14 @@ cmd_verify() {
 	unlocked=$(printf '%s\n' "${log}" | grep -c "${A100_MODULE}: unlocked" 2>/dev/null || true)
 	[ -n "${unlocked}" ] || unlocked=0
 	if [ -z "${log}" ]; then
-		r_warn "读不到内核日志（${A100_DMESG_FILE:-dmesg}），无法判断事务是否发生"
+		r_warn "cannot read the kernel log (${A100_DMESG_FILE:-dmesg}), so the transaction cannot be judged"
 	elif [ "${unlocked}" -gt 0 ]; then
 		r_ok "dmesg: ${A100_MODULE}: unlocked × ${unlocked}"
 	else
 		if [ "${armed}" = 1 ]; then
-			r_fail "配置要求解锁，但日志里没有 '${A100_MODULE}: unlocked'：事务没有发生"
+			r_fail "the config asks for the unlock but the log has no '${A100_MODULE}: unlocked': the transaction never ran"
 		else
-			r_warn "日志里没有 '${A100_MODULE}: unlocked'"
+			r_warn "the log has no '${A100_MODULE}: unlocked'"
 		fi
 	fi
 	pass_line=$(printf '%s\n' "${log}" | grep -o -E 'pass=[0-9]+/[0-9]+' 2>/dev/null | tail -1 || true)
@@ -1182,28 +1182,28 @@ cmd_verify() {
 		local good=${pass_line#pass=}
 		local a=${good%%/*} b=${good##*/}
 		if [ "${a}" = "${b}" ]; then
-			r_ok "事务步骤 ${pass_line}"
+			r_ok "transaction steps ${pass_line}"
 		else
-			r_fail "事务步骤 ${pass_line}：没有全部通过"
+			r_fail "transaction steps ${pass_line}: not all of them passed"
 		fi
 	elif [ "${armed}" = 1 ] && [ -n "${log}" ]; then
-		r_warn "日志里没有 pass=M/M 记录（老日志被 ring buffer 挤掉了？重启后再看）"
+		r_warn "the log holds no pass=M/M line (has the ring buffer scrolled past it? look again after a reboot)"
 	fi
 	# Matched in the shell, not through a pipe: ${log} is the whole ring buffer
 	# and blows past the 64 KiB pipe buffer, so `grep -q` would exit early and
 	# SIGPIPE the producer under pipefail - turning a real failure line into
 	# "no such line".
 	if [[ ${log} == *"${A100_MODULE}: unlock failed"* ]]; then
-		r_fail "日志里有 '${A100_MODULE}: unlock failed'：至少一张卡的事务失败"
+		r_fail "the log has '${A100_MODULE}: unlock failed': at least one card's transaction failed"
 	fi
 	# The bare phrase is not a failure signal: the success line is
 	# "runtime layer ready (...)", so matching "runtime layer" warned on every
 	# healthy boot. Only the two messages the module prints when it gives up are
 	# failures, and ready is worth confirming out loud.
 	if [[ ${log} == *"runtime layer unavailable"* ]] 		|| [[ ${log} == *"runtime layer did not attach"* ]]; then
-		r_fail "日志显示 runtime layer 没起来：mclk / hbm_idle 这些运行期开关是死的"
+		r_fail "the log says the runtime layer did not come up: the mclk / hbm_idle knobs are dead"
 	elif [[ ${log} == *"runtime layer ready"* ]]; then
-		r_ok "runtime layer 已就绪（mclk / hbm_idle 可用）"
+		r_ok "runtime layer is up (mclk / hbm_idle available)"
 	fi
 
 	# 3. configuration vs this boot
@@ -1213,18 +1213,18 @@ cmd_verify() {
 		cfgv=$(cfg_get "${key}" || true)
 		bootv=$(value_seen_in_cmdline "${key}" || true)
 		if [ "${cfgv}" != "${bootv}" ]; then
-			differing+=("${key}: 配置=${cfgv:-—} 本次启动=${bootv:-—}")
+			differing+=("${key}: config=${cfgv:--} this boot=${bootv:--}")
 		fi
 	done
 	if [ ${#differing[@]} -eq 0 ]; then
-		r_ok "配置与本次启动一致"
+		r_ok "the config matches this boot"
 	else
 		local d
 		for d in "${differing[@]}"; do
 			if a100_key_is_runtime "${d%%:*}"; then
-				r_warn "${d}（运行期开关，重启不影响；用 set 重新下发）"
+				r_warn "${d} (a runtime knob: a reboot does not change it; set it again)"
 			else
-				r_fail "${d}：配置和本次启动不一致，apply 了吗？重启了吗？"
+				r_fail "${d}：the config and this boot disagree - did you apply, and did you reboot?"
 			fi
 		done
 	fi
@@ -1240,14 +1240,14 @@ cmd_verify() {
 	done
 	if [ ${#images[@]} -eq 0 ]; then
 		if [ "${armed}" = 1 ]; then
-			r_fail "${A100_ROOT}/boot 下找不到 ${A100_KERNEL_RELEASE} 的 initramfs：模块根本不会在 nvidia 之前加载"
+			r_fail "no initramfs for ${A100_KERNEL_RELEASE} under ${A100_ROOT}/boot: the module will never load before nvidia"
 		else
-			r_warn "${A100_ROOT}/boot 下找不到当前内核的 initramfs"
+			r_warn "${A100_ROOT}/boot no initramfs for the running kernel under ${A100_ROOT}/boot"
 		fi
 	else
 		local suffix=""
 		if [ ${#images[@]} -gt 1 ]; then
-			suffix=" 等 ${#images[@]} 个"
+			suffix=" (+${#images[@]} more)"
 		fi
 		r_ok "initramfs: ${images[0]##*/}${suffix}"
 		local lister=""
@@ -1259,30 +1259,30 @@ cmd_verify() {
 			local listing
 			listing=$("${lister}" "${images[0]}" 2>/dev/null || true)
 			if [[ ${listing} == *"${A100_MODULE}.ko"* ]]; then
-				r_ok "${images[0]##*/} 里有 ${A100_MODULE}.ko"
+				r_ok "${images[0]##*/} contains ${A100_MODULE}.ko"
 			else
-				r_fail "${images[0]##*/} 里没有 ${A100_MODULE}.ko：解锁不会在 nvidia 绑定之前运行"
+				r_fail "${images[0]##*/} does not contain ${A100_MODULE}.ko: the unlock will not run before nvidia binds"
 			fi
 		else
-			r_warn "没有验证 initramfs 内容（需要 ${lister:-lsinitramfs}，且不支持从假根目录里解包）"
+			r_warn "initramfs content was not checked (needs ${lister:-lsinitramfs}, and unpacking from a fake root is not supported)"
 		fi
 	fi
 
 	# 5. the other channel, which this CLI never edits
 	if status_modprobe_targets >/dev/null 2>&1; then
-		r_warn "${A100_MODPROBE_FILE} 里有生效的 options 行（targets=...）；那是另一个下发通道，和本工具的参数会叠加，删掉它由安装脚本那边负责"
+		r_warn "${A100_MODPROBE_FILE} carries an effective options line (targets=...); that is a second channel whose parameters stack with this tool's - removing it is the installer's job"
 	fi
 
 	echo
 	if [ "${REPORT_FAILS}" -gt 0 ]; then
-		printf '%s: verify 未通过（%d 项失败，%d 项警告）\n' "${A100_CLI}" "${REPORT_FAILS}" "${REPORT_WARNS}" >&2
+		printf '%s: verify FAILED (%d failures, %d warnings)\n' "${A100_CLI}" "${REPORT_FAILS}" "${REPORT_WARNS}" >&2
 		return 1
 	fi
 	if [ "${REPORT_WARNS}" -gt 0 ]; then
-		printf '%s: verify 通过，但有 %d 项警告值得看一眼\n' "${A100_CLI}" "${REPORT_WARNS}"
+		printf '%s: verify passed with %d warning(s) worth a look\n' "${A100_CLI}" "${REPORT_WARNS}"
 		return 0
 	fi
-	printf '%s: verify 通过\n' "${A100_CLI}"
+	printf '%s: verify passed\n' "${A100_CLI}"
 }
 
 # -------------------------------------------------------------------- doctor
@@ -1290,16 +1290,16 @@ cmd_doctor() {
 	cfg_load
 	REPORT_FAILS=0
 	REPORT_WARNS=0
-	step "环境诊断"
+	step "environment"
 
 	local version
 	version=$(a100_version_string)
-	r_ok "版本 ${version}（内嵌 ${A100_VERSION_EMBEDDED}）"
+	r_ok "version ${version} (embedded ${A100_VERSION_EMBEDDED})"
 
 	if detect_backend; then
-		r_ok "引导器后端：${A100_GRUB_FILE} + ${BACKEND_TOOL}"
+		r_ok "bootloader backend: ${A100_GRUB_FILE} + ${BACKEND_TOOL}"
 	else
-		r_warn "引导器后端不可用，apply 会拒绝执行："
+		r_warn "the bootloader backend is unusable and apply will refuse:"
 		local s
 		for s in "${BACKEND_SEEN[@]}"; do
 			note "- ${s}"
@@ -1307,25 +1307,25 @@ cmd_doctor() {
 	fi
 
 	if [ -f "${A100_INSTALLED_CLI}" ]; then
-		r_ok "已安装 CLI: ${A100_INSTALLED_CLI}"
+		r_ok "installed CLI: ${A100_INSTALLED_CLI}"
 	else
-		r_warn "${A100_INSTALLED_CLI} 不在位（还没有安装这一份 CLI？）"
+		r_warn "${A100_INSTALLED_CLI} is not in place (has this CLI been installed yet?)"
 	fi
 	if [ -f "${A100_INSTALLED_LIB}" ]; then
-		r_ok "已安装共享库: ${A100_INSTALLED_LIB}"
+		r_ok "installed shared library: ${A100_INSTALLED_LIB}"
 	else
-		r_warn "${A100_INSTALLED_LIB} 不在位"
+		r_warn "${A100_INSTALLED_LIB} is not in place"
 	fi
 
 	# A CLI that is older than the staged module is how a renamed module_param
 	# turns into a boot-time "unknown parameter".
 	local staged="${A100_USR_SRC_DIR}/${A100_PKG}-${version}"
 	if [ -d "${staged}" ]; then
-		r_ok "dkms 源码树在位: ${staged}"
+		r_ok "dkms source tree present: ${staged}"
 		if [ -f "${staged}/dkms.conf" ] && grep -qx "PACKAGE_NAME=\"${A100_PKG}\"" "${staged}/dkms.conf"; then
-			r_ok "dkms.conf 认得 ${A100_PKG}"
+			r_ok "dkms.conf knows ${A100_PKG}"
 		else
-			r_fail "${staged}/dkms.conf 不认得 ${A100_PKG}：版本对不上，或那棵树不是本项目留下的"
+			r_fail "${staged}/dkms.conf does not know ${A100_PKG}: version mismatch, or that tree came from somewhere else"
 		fi
 	else
 		local -a others=()
@@ -1334,9 +1334,9 @@ cmd_doctor() {
 			[ -f "${d}" ] && others+=("$(dirname "${d}")")
 		done
 		if [ ${#others[@]} -gt 0 ]; then
-			r_fail "脚本版本 ${version}，但暂存的是 $(printf '%s ' "${others[@]##*/}")：脚本和已安装模块不是同一版"
+			r_fail "script version ${version}, but what is staged is $(printf '%s ' "${others[@]##*/}"): the script and the installed module are not the same version"
 		else
-			r_warn "${A100_USR_SRC_DIR} 下没有 ${A100_PKG}-${version}：这台机器可能还没跑过 packaging/install.sh"
+			r_warn "${A100_USR_SRC_DIR} no ${A100_PKG}-${version}: packaging/install.sh has probably never run here"
 		fi
 	fi
 
@@ -1345,46 +1345,46 @@ cmd_doctor() {
 	local log unknown
 	log=$(dmesg_text)
 	if [ -z "${log}" ]; then
-		r_warn "读不到内核日志（${A100_DMESG_FILE:-dmesg}），无法检查参数名是否被模块接受"
+		r_warn "cannot read the kernel log (${A100_DMESG_FILE:-dmesg}), so module parameter names cannot be checked"
 	else
 		unknown=$(printf '%s\n' "${log}" \
 			| grep -i -E "(unknown parameter|unknown boot option|Unknown kernel command line parameters)" \
 			| grep -i "${A100_MODULE}" 2>/dev/null || true)
 		if [ -n "${unknown}" ]; then
-			r_fail "日志里有不被 ${A100_MODULE} 认识的参数，内核直接忽略它们："
+			r_fail "the log shows parameters ${A100_MODULE} does not recognise; the kernel silently ignores them:"
 			printf '%s\n' "${unknown}" | while IFS= read -r line; do
 				[ -n "${line}" ] && note "${line}"
 			done
-			note "通常是模块版本和这些参数名不匹配：核对 /usr/src/${A100_PKG}-*/main.c 的 module_param 名字"
+			note "usually the module version does not match these names: check the module_param names in /usr/src/${A100_PKG}-*/main.c"
 		else
-			r_ok "日志里没有 unknown parameter 之类的抱怨"
+			r_ok "the log has no unknown-parameter complaints"
 		fi
 	fi
 
 	local loaded
 	loaded=$(query_module_loaded)
 	if [ "${loaded}" = yes ]; then
-		r_ok "${A100_MODULE} 已加载"
+		r_ok "${A100_MODULE} is loaded"
 	else
-		r_warn "${A100_MODULE} 未加载（或未安装）"
+		r_warn "${A100_MODULE} is not loaded (or not installed)"
 	fi
 	if [ ! -d "${A100_PARAM_DIR}" ]; then
-		r_warn "没有 ${A100_PARAM_DIR}：模块没加载，运行期开关无处可写"
+		r_warn "no ${A100_PARAM_DIR}: the module is not loaded, so there is nowhere to write the runtime knobs"
 	fi
 	if status_modprobe_targets >/dev/null 2>&1; then
-		r_warn "${A100_MODPROBE_FILE} 里有生效的 options 行；它和本工具是两条独立通道，会叠加"
+		r_warn "${A100_MODPROBE_FILE} carries an effective options line; it is a second channel and stacks with this tool"
 	fi
 
 	echo
 	if [ "${REPORT_FAILS}" -gt 0 ]; then
-		printf '%s: doctor 发现 %d 个问题（%d 项警告）\n' "${A100_CLI}" "${REPORT_FAILS}" "${REPORT_WARNS}" >&2
+		printf '%s: doctor found %d problem(s) (%d warnings)\n' "${A100_CLI}" "${REPORT_FAILS}" "${REPORT_WARNS}" >&2
 		return 1
 	fi
 	if [ "${REPORT_WARNS}" -gt 0 ]; then
-		printf '%s: doctor 通过，%d 项警告\n' "${A100_CLI}" "${REPORT_WARNS}"
+		printf '%s: doctor passed with %d warning(s)\n' "${A100_CLI}" "${REPORT_WARNS}"
 		return 0
 	fi
-	printf '%s: doctor 通过\n' "${A100_CLI}"
+	printf '%s: doctor passed\n' "${A100_CLI}"
 }
 
 cmd_version() {
