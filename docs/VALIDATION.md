@@ -158,9 +158,14 @@
 **通过判据**：`hbm_ecc=1` + `sideband=1` + scrub 无异常 + `ecc_ctrl` 的 bit0/bit6 为 1。
 ECC 的**可见性**不可得，这是 InfoROM 决定的，不是故障（R2）。
 
-**为什么超频时必须留着 ECC**：社区实测结论是 ECC 会捕获 93 °C 以上出现的静默边缘单元
-DED，且**不产生 Xid**；90 °C 以下杂散位噪声由 ECC 纠正。既然看不到计数器，
-就用 **HBM 温度**当替代判据：90 °C 警戒，93 °C 以上停止超频负载。
+**为什么超频时必须留着 ECC（社区文档的结论）**：ECC 会捕获 93 °C 以上出现的静默边缘
+单元 DED，且**不产生 Xid**；90 °C 以下杂散位噪声由 ECC 纠正，93 °C 以上出现真实错误，
+与设定的频率无关。
+
+**用温度当替代判据是本项目的推论，不是文档的结论**：文档只给上述事实和
+"keep the HBM cool"，没给监控方法，也没公开那两个数字的测量条件。在"计数器不可见"
+这个前提下，看 `temperature.memory`、90 °C 警戒、93 °C 以上停负载是合理选择，
+但别当成硬阈值。
 
 **失败时看哪里**：
 `ECC refused (...): the silicon/InfoROM prerequisite failed and ecc=2 cannot override it`
