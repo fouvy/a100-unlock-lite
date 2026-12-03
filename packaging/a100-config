@@ -1196,8 +1196,14 @@ cmd_verify() {
 	if [[ ${log} == *"${A100_MODULE}: unlock failed"* ]]; then
 		r_fail "日志里有 '${A100_MODULE}: unlock failed'：至少一张卡的事务失败"
 	fi
-	if [[ ${log} == *"runtime layer"* ]]; then
-		r_warn "日志提到 runtime layer 不可用：mclk / hbm_idle 这些运行期开关会是死的"
+	# The bare phrase is not a failure signal: the success line is
+	# "runtime layer ready (...)", so matching "runtime layer" warned on every
+	# healthy boot. Only the two messages the module prints when it gives up are
+	# failures, and ready is worth confirming out loud.
+	if [[ ${log} == *"runtime layer unavailable"* ]] 		|| [[ ${log} == *"runtime layer did not attach"* ]]; then
+		r_fail "日志显示 runtime layer 没起来：mclk / hbm_idle 这些运行期开关是死的"
+	elif [[ ${log} == *"runtime layer ready"* ]]; then
+		r_ok "runtime layer 已就绪（mclk / hbm_idle 可用）"
 	fi
 
 	# 3. configuration vs this boot
