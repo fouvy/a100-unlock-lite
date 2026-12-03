@@ -30,7 +30,9 @@ It lives at `/usr/sbin/a100-config` with a shared library at
 `/usr/share/a100-unlock/lib/a100-common.sh`. Both are installed by
 `make install-config`, wired in as step 5 of `install.sh`, and removed as step 4
 of `remove.sh`. It needs bash 4.4+. `set`, `unset` and `apply` need root;
-`status`, `verify` and `doctor` are read-only and do not.
+`status`, `verify` and `doctor` are read-only and do not — but the CLI lives in
+`/usr/sbin`, which is not on a normal user's `PATH`, so in practice call it as
+`sudo a100-config ...` or `/usr/sbin/a100-config ...`.
 
 ---
 
