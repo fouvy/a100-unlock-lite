@@ -293,6 +293,7 @@ static const struct gu_family ga100_a100 = {
 	.pmu_riscv = false,
 	.feat = &ampere_features,
 	.scrub_via_dmactl = true,
+	.sm_reconfig = true,
 };
 
 #define GA100_A100(id) { .device = (id), .chip = 0x170, .family = &ga100_a100 }
@@ -313,6 +314,24 @@ const struct gu_card *gu_card_find(u16 device)
 		if (cards[i].device == device)
 			return &cards[i];
 	return NULL;
+}
+
+/* SM-RECONFIG is one contiguous register per GPC sitting inside the
+ * privileged table, between the FBPA PLL permission windows and the WPR1
+ * write. sm_reconfig=0 drops that group in place rather than pulling the
+ * entries into a table of their own: their position in the sequence is the
+ * reason they are there, and moving them past the WPR1 write would change an
+ * order this project has no hardware evidence about. */
+static bool gu_is_sm_reconfig(u32 addr)
+{
+	return addr >= GU_SM_RECONFIG_OVR(0) &&
+	       addr < GU_SM_RECONFIG_OVR(GU_SM_RECONFIG_GPC_COUNT);
+}
+
+static bool gu_write_kept(const struct gu_family *family,
+			  const struct gu_reg_write *write)
+{
+	return family->sm_reconfig || !gu_is_sm_reconfig(write->addr);
 }
 
 /* Flatten the recipe into the single sequence the Booter executor consumes.
@@ -339,8 +358,13 @@ int gu_recipe_prepare(const struct gu_family *family, bool ecc_enabled,
 		return -EINVAL;
 	/* The executor owns the last slot for WPR2 restoration. */
 	slots--;
-	for (i = 0; i < ARRAY_SIZE(tables); i++)
-		prefix += tables[i].count;
+	for (i = 0; i < ARRAY_SIZE(tables); i++) {
+		size_t j;
+
+		for (j = 0; j < tables[i].count; j++)
+			if (gu_write_kept(family, &tables[i].entries[j]))
+				prefix++;
+	}
 	enable_count = ecc_enabled ? ecc->enabled.count : 0;
 	/* Keep dependent ECC mode writes together on a fresh launch: the
 	 * prefix is padded up to the launch boundary, so the whole ECC block
@@ -351,11 +375,18 @@ int gu_recipe_prepare(const struct gu_family *family, bool ecc_enabled,
 	prepared = kcalloc(total, sizeof(*prepared), GFP_KERNEL);
 	if (!prepared)
 		return -ENOMEM;
+	/* Copied entry by entry rather than per table, so a group the module
+	 * parameters dropped is left out without disturbing the order of what
+	 * remains. This runs once per boot transaction. */
 	for (i = 0; i < ARRAY_SIZE(tables); i++) {
-		if (tables[i].count)
-			memcpy(prepared + used, tables[i].entries,
-			       tables[i].count * sizeof(*prepared));
-		used += tables[i].count;
+		size_t j;
+
+		for (j = 0; j < tables[i].count; j++) {
+			const struct gu_reg_write *write = &tables[i].entries[j];
+
+			if (gu_write_kept(family, write))
+				prepared[used++] = *write;
+		}
 	}
 	while (used < prefix) {
 		prepared[used] = prepared[used - 1];

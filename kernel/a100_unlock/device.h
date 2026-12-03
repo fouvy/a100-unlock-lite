@@ -11,9 +11,9 @@ struct gu_family;
  * firmware assets are never stored here.
  *
  * family is a writable copy of recipe->family that main.c refreshes before
- * every transaction: the fma, p2p and ecc module parameters decide there
- * which of the recipe's tables actually run. The copy lets one card be
- * narrowed without touching the const table another card may share. */
+ * every transaction: the fma, sm_reconfig, p2p and ecc module parameters
+ * decide there which of the recipe's tables actually run. The copy lets one
+ * card be narrowed without touching the const table another card may share. */
 struct gu_device {
 	struct pci_dev *pdev;
 	const struct gu_card *recipe;

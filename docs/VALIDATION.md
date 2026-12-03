@@ -87,7 +87,7 @@
 
 - [ ] `./scripts/build-in-docker.sh` 成功，产出 `build/kmod/a100_unlock.ko`
 - [ ] `modinfo build/kmod/a100_unlock.ko` 列出 7 个参数
-      （`targets`、`fma`、`ecc`、`p2p`、`a100_mclk_ndiv`、`a100_hbm_idle_ms`、`a100_hbm_idle_ndiv`）
+      （`targets`、`fma`、`sm_reconfig`、`ecc`、`p2p`、`a100_mclk_ndiv`、`a100_hbm_idle_ms`、`a100_hbm_idle_ndiv`）
       且 `firmware=` 含上述 4 个 blob
 
 **通过判据**：产物存在、无编译警告级别的异常、参数与固件清单齐全。

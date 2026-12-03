@@ -85,8 +85,9 @@ struct gu_fuse_layout {
 
 /* GA100-only recipe table. The const table below is the stock policy; each
  * card gets a writable copy in main.c (struct gu_device::family), from which
- * the module parameters remove whole tables. Structural pointers (fw, booter,
- * feat, fuse) are never edited, only the tables and the two switches. */
+ * the module parameters remove whole tables or, for SM-RECONFIG, one group
+ * inside the privileged table. Structural pointers (fw, booter, feat, fuse)
+ * are never edited, only the tables and the switches. */
 struct gu_family {
 	const char *name;
 	const struct gu_fuse_layout *fuse;
@@ -110,6 +111,9 @@ struct gu_family {
 	const struct gu_feature_layout *feat;
 	const struct gu_ecc_recipe *ecc; /* NULL when ECC writes are not wanted */
 	bool p2p; /* verify the secure-option read after the privileged writes */
+	/* write the per-GPC SM-RECONFIG TPC overrides that sit inside the
+	 * privileged table (sm_reconfig=0 drops that group in place) */
+	bool sm_reconfig;
 	enum gu_memory_kind memory;
 	bool scrub_via_dmactl; /* post-reset scrub status in DMACTL, not HWCFG2 */
 };
@@ -135,7 +139,8 @@ const struct gu_card *gu_card_find(u16 device);
 
 /* Allocates the complete privileged sequence; caller owns *writes. Takes the
  * card's writable family copy so the module parameters decide, by emptying
- * selectors, p2p and ecc, how much of the recipe is assembled. */
+ * selectors, p2p and ecc and by dropping the SM-RECONFIG group, how much of
+ * the recipe is assembled. */
 int gu_recipe_prepare(const struct gu_family *family, bool ecc_enabled,
 		      struct gu_reg_write **writes, size_t *count);
 

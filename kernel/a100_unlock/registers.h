@@ -196,7 +196,10 @@
 #define GU_XP_CE0_OFFSET              0x00088ce0u
 
 /* GA100 per-GPC TPC enable override, cmpunlocker "SM-RECONFIG". The fuse
- * block's STATUS_OPT_TPC_GPC (fuses.c) shows the effect. */
+ * block's STATUS_OPT_TPC_GPC (fuses.c) shows the effect. One register per GPC,
+ * contiguous; GU_SM_RECONFIG_GPC_COUNT bounds them so the group can be
+ * recognised by address. */
+#define GU_SM_RECONFIG_GPC_COUNT      8u
 #define GU_SM_RECONFIG_OVR(gpc)       (0x00820a40u + (gpc) * 4u)
 
 /* GA100 ECC and WPR/MMU-lock ranges. */

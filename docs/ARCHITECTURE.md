@@ -135,7 +135,7 @@ BAR0 必须至少映射 `A100_BAR0_MIN_LEN = 0x9a4000`，因为要覆盖 FBPA �
   CMP 170HX 的 ID **有意不存在**：那些 ID 只在 gpu-unlock 的卡专用内存几何表下有意义，
   而本模块从不写几何表。已刷 A100 VBIOS 的 170HX 会以 `10de:20b5` 枚举，落在这唯一条目上。
 - **recipe 只读共享**：`gu_family` / 各寄存器表都是 `const`，同型号多卡共用同一份表；
-  `struct a100_card` 里的 family 指针指向它，模块参数（`fma`/`ecc`/`p2p`）在每次事务前
+  `struct a100_card` 里的 family 指针指向它，模块参数（`fma`/`sm_reconfig`/`ecc`/`p2p`）在每次事务前
   **收窄**出副本，不去改表本身。
 - **固件 interning**：模块级 `struct a100_unlock_shared shared` 持有共享固件资源，
   四个 `MODULE_FIRMWARE`（`gsp_tu10x.bin`、`gsp_boot_ga100.bin`、

@@ -7,6 +7,7 @@
  * back exactly as it found it:
  *
  *   - FP64 / full-rate SM speed selectors (SS0/SS1), unless fma=0
+ *   - the per-GPC SM-RECONFIG TPC overrides, unless sm_reconfig=0
  *   - PCIe P2P mailbox permissions and secure-option read override, unless p2p=0
  *   - HBM/L2 ECC enable, unless ecc=0 (ecc=1 skips it when the board declines)
  *   - the FBPA PLL/refresh PLMs the runtime layer needs later
@@ -47,6 +48,15 @@ MODULE_PARM_DESC(targets,
 static bool fma = true;
 module_param(fma, bool, 0644);
 MODULE_PARM_DESC(fma, "write the SM speed selectors (default: on)");
+
+/* cmpunlocker's SM-RECONFIG overrides: one per-GPC TPC enable register, kept
+ * so the card is left in the state that patch produces. Nothing in this module
+ * depends on them, so they are a switch of their own rather than part of fma -
+ * that one is the FP64/full-rate unlock, this one has no measured effect. */
+static bool sm_reconfig = true;
+module_param(sm_reconfig, bool, 0644);
+MODULE_PARM_DESC(sm_reconfig,
+	"write the per-GPC SM-RECONFIG TPC overrides (default: on)");
 
 static int ecc = 1;
 module_param(ecc, int, 0644);
@@ -253,6 +263,8 @@ static void prepare_family(struct a100_card *card)
 	*card->family = *card->device.recipe->family;
 	if (!fma)
 		card->family->selectors.count = 0;
+	if (!sm_reconfig)
+		card->family->sm_reconfig = false;
 	if (!p2p)
 		card->family->p2p = false;
 	if (ecc_mode == 0)

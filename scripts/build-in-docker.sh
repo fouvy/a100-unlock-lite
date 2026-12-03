@@ -94,8 +94,12 @@ if [ -z "${KDIR}" ]; then
 	exit 1
 fi
 echo "KDIR=${KDIR}"
-make --version | head -1
-gcc --version | head -1
+# sed -n 1p rather than | head -1: under `set -o pipefail`, head exits after
+# one line and the writer dies of SIGPIPE, which the pipeline then reports as a
+# failure. That is a false build failure, and it is intermittent - it depends on
+# whether the writer had finished before head closed the pipe.
+make --version | sed -n 1p
+gcc --version | sed -n 1p
 
 case "${AU_MODE}" in
 self-test)
