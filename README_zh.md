@@ -73,6 +73,43 @@ preset 里，要显式点名。
 备份、写后从生成物回读校验、不一致自动恢复。systemd-boot 或 `grub2-mkconfig` 的机器它一律
 拒绝，并打印手工做法。完整命令参考见 [`docs/CONFIG.md`](docs/CONFIG.md)。
 
+### `set` 的选项
+
+| 选项 | 取值 | 设的是什么 |
+|---|---|---|
+| `--preset unlocked` | — | 一次设齐四个冷启动开关：`fma=on sm_reconfig=on p2p=on ecc=force` |
+| `--targets detect` | — | 用 `lspci -Dn` 扫 `10de:20b5`，写入完整 BDF |
+| `--targets clear` | — | 不点名任何卡；模块即使加载也保持 inert |
+| `--target <bdf\|vendor:device>` | 可重复 | 点名一张卡；每出现一次就替换整个清单 |
+| `--fma` | `on` `off` `default` | FP64 与 SM 满速 |
+| `--sm-reconfig` | `on` `off` `default` | cmpunlocker 的每 GPC SM-RECONFIG 块 |
+| `--p2p` | `on` `off` `default` | PCIe P2P |
+| `--ecc` | `off` `auto` `force` `default` | HBM ECC。`auto` = `ecc=1`（板卡说需要才写），`force` = `ecc=2`——转换卡要的是这个 |
+| `--mclk <MHz>` | `default` | 显存频率；MHz 会换算成 NDIV（`27 × NDIV`） |
+| `--hbm-idle <ms>` | `default` | 空闲多久后降频，`0` = 关 |
+| `--hbm-idle-ndiv <n>` | `default` | 空闲时用的 NDIV |
+| `--once` | — | 与三个运行期选项同用：只写 sysfs，不落盘 |
+| `--dry-run` | — | 只打印会做什么，不写文件也不写 sysfs |
+
+值写 `default` 等于删掉那个键，也就是"跟随模块默认"。其余命令：`status`（配置 /
+本次启动 / 硬件回读并排）、`unset <KEY>...`、`verify`（开机自检）、`doctor`（装机诊断）、
+`help`、`version`。
+
+三种最常见的用法：
+
+```sh
+# 两张卡全解锁，不超频
+sudo a100-config set --preset unlocked --targets detect
+sudo a100-config apply          # 然后断电重启，再 verify
+
+# 只这一次试试 1728 MHz，不落盘
+sudo a100-config set --mclk 1728 --once
+cat /sys/kernel/a100_unlock/0000:41:00.0/mclk_mhz
+
+# 停用解锁，但什么都不卸载
+sudo a100-config set --targets clear && sudo a100-config apply
+```
+
 **装完默认什么都不做**：`targets` 为空时模块在读 PCI 之前就返回，不请求固件、不碰寄存器。
 要让功能生效，得点名你的卡。
 

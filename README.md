@@ -87,6 +87,44 @@ restores the backup if they disagree. On a systemd-boot or `grub2-mkconfig`
 machine it refuses and prints the hand-edit route instead. Full command
 reference: [`docs/CONFIG.md`](docs/CONFIG.md).
 
+### `set` options
+
+| Option | Values | What it sets |
+|---|---|---|
+| `--preset unlocked` | — | the four cold-boot switches at once: `fma=on sm_reconfig=on p2p=on ecc=force` |
+| `--targets detect` | — | scan `lspci -Dn` for `10de:20b5`, write the full BDFs |
+| `--targets clear` | — | name no card; the module stays inert even when loaded |
+| `--target <bdf\|vendor:device>` | repeatable | name one card; each occurrence replaces the whole list |
+| `--fma` | `on` `off` `default` | FP64 and full SM speed |
+| `--sm-reconfig` | `on` `off` `default` | cmpunlocker's per-GPC SM-RECONFIG block |
+| `--p2p` | `on` `off` `default` | PCIe peer-to-peer |
+| `--ecc` | `off` `auto` `force` `default` | HBM ECC. `auto` = `ecc=1` (only if the board asks), `force` = `ecc=2` — what a converted card needs |
+| `--mclk <MHz>` | `default` | memory clock; MHz is converted to NDIV (`27 × NDIV`) |
+| `--hbm-idle <ms>` | `default` | idle time before downclocking, `0` = off |
+| `--hbm-idle-ndiv <n>` | `default` | NDIV used while idle |
+| `--once` | — | with the three runtime options: write sysfs only, persist nothing |
+| `--dry-run` | — | print what would happen, write neither file nor sysfs |
+
+A value of `default` deletes the key, which means "follow the module default".
+The other commands are `status` (config / this boot / readback side by side),
+`unset <KEY>...`, `verify` (post-boot check), `doctor` (installation diagnosis),
+`help` and `version`.
+
+Three things people actually do:
+
+```sh
+# full unlock on both cards, no overclock
+sudo a100-config set --preset unlocked --targets detect
+sudo a100-config apply          # then power-cycle, then verify
+
+# try 1728 MHz for this boot only, keep nothing
+sudo a100-config set --mclk 1728 --once
+cat /sys/kernel/a100_unlock/0000:41:00.0/mclk_mhz
+
+# stop unlocking, keep everything installed
+sudo a100-config set --targets clear && sudo a100-config apply
+```
+
 Nothing is enabled out of the box: with an empty `targets` the module returns
 before it reads PCI, so an installed module does nothing until you name a card.
 
