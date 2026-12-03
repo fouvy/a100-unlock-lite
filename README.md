@@ -9,18 +9,28 @@
 | PCIe P2P | `p2p` |
 | 显存 ECC | `ecc` |
 | 显存频率可调 | `a100_mclk_ndiv` + sysfs |
-| HBM 空闲降频（省电） | `a100_hbm_idle_ms` / `a100_hbm_idle_ndiv` |
+| HBM 空闲降频 | `a100_hbm_idle_ms` / `a100_hbm_idle_ndiv`（默认关） |
 
 FP64、P2P、ECC 在开机时那一次事务里写完；显存频率和空闲降频在驱动绑定之后由同一个模块托管。
 
 ## 先说清楚现状
 
-**能编译、能安装，但没有上过真机。** 五项功能全部只做到"代码写完 + 编译通过 + 代码审查"，
-没有任何一条真机执行记录。所以：
+**FP64、P2P、ECC 和显存超频已在真机上跑通，空闲降频默认关闭。**
 
-- 不要在生产机上试，也不要在这台机器上跑你不能丢的数据。**卡本身断电就能回到未解锁
-  状态**（本模块不写 VBIOS、不写熔丝、不改显存几何），但显存时钟和 ECC 出问题时，
-  跑在上面的任务和文件系统可能先坏，这部分断电救不回来。
+实测记录（转成 A100 80GB PCIe 的 CMP 170HX，Debian 13 / 6.12.118 / 驱动 615.71.09）：
+
+- 开机事务成功，`unlocked`，ECC、P2P、FP64 全部到位。
+- 显存从 1512 MHz 超到 **1728 MHz**（NDIV 64），PLL 系数 `0x00014001` 已回读确认。
+- `nvidia-smi` **不会**显示这个频率：A100 的显存频率字段是 RM 的固定报告值（恒为 1512），
+  真实时钟只看 `/sys/kernel/a100_unlock/<bdf>/mclk_mhz` 或寄存器。
+- 空闲降频实测有效（30 秒无活动降到 NDIV 20），但 A100 的 HBM 不会随之降压，
+  **省不到电**，所以默认关掉，只作为可选功能保留。
+
+风险面仍然存在：
+
+- 不要在这台机器上跑你不能丢的数据。**卡本身断电就能回到未解锁状态**（本模块不写
+  VBIOS、不写熔丝、不改显存几何），但显存时钟和 ECC 出问题时，跑在上面的任务和
+  文件系统可能先坏，这部分断电救不回来。
 - 你需要能物理断电。卡若被停在异常状态，`reboot` 不够，得真正断电。
 - 最坏情况不是"功能没开"，而是显存控制器被停住、只能断电恢复。
 
@@ -51,8 +61,7 @@ sudo ./packaging/install.sh         # 编译 + dkms + 固件 + initramfs
 
 ```text
 a100_unlock.targets=0000:31:00.0 a100_unlock.fma=1 a100_unlock.p2p=1 \
-a100_unlock.ecc=1 a100_unlock.a100_mclk_ndiv=0 a100_unlock.a100_hbm_idle_ms=30000 \
-a100_unlock.a100_hbm_idle_ndiv=20 iommu=pt
+a100_unlock.ecc=1 a100_unlock.a100_mclk_ndiv=0
 ```
 
 `0000:31:00.0` 换成 `lspci -D` 里你那张卡的实际地址。写成一行即可（上面折行只是为了好读），
@@ -60,7 +69,7 @@ a100_unlock.a100_hbm_idle_ndiv=20 iommu=pt
 
 ```sh
 # /etc/default/grub
-GRUB_CMDLINE_LINUX="a100_unlock.targets=0000:31:00.0 a100_unlock.fma=1 a100_unlock.p2p=1 a100_unlock.ecc=1 a100_unlock.a100_mclk_ndiv=0 a100_unlock.a100_hbm_idle_ms=30000 a100_unlock.a100_hbm_idle_ndiv=20 iommu=pt"
+GRUB_CMDLINE_LINUX="a100_unlock.targets=0000:31:00.0 a100_unlock.fma=1 a100_unlock.p2p=1 a100_unlock.ecc=1 a100_unlock.a100_mclk_ndiv=0"
 
 sudo update-grub      # Debian/Ubuntu；Fedora/RHEL 用 grub2-mkconfig
 ```
@@ -75,7 +84,7 @@ a100_unlock.targets=0000:31:00.0 a100_unlock.fma=1 a100_unlock.p2p=0 a100_unlock
 
 ```sh
 # /etc/modprobe.d/a100-unlock.conf
-options a100_unlock targets=0000:31:00.0 fma=1 p2p=1 ecc=1 a100_mclk_ndiv=0 a100_hbm_idle_ms=30000
+options a100_unlock targets=0000:31:00.0 fma=1 p2p=1 ecc=1 a100_mclk_ndiv=0
 ```
 
 **两条路径选一条用，不要同时设**：两处都写时哪一处生效取决于内核解析顺序，一旦搞错，
@@ -111,7 +120,7 @@ dmesg | grep a100_unlock        # 期望看到 "unlocked"
 | `ecc=0/1/2` | 1 | 冷启动 |
 | `p2p=0/1` | 1 | 冷启动 |
 | `a100_mclk_ndiv=0..80` | 0（不动频率） | 运行期 |
-| `a100_hbm_idle_ms` / `a100_hbm_idle_ndiv` | 30000 / 20 | 运行期 |
+| `a100_hbm_idle_ms` / `a100_hbm_idle_ndiv` | 0（关）/ 20 | 运行期 |
 
 `ecc`：`0` 不写 ECC 表；`1` 板卡说需要才写；`2` 强制，但**只能覆盖"板卡自己说不要"**，
 硅片前置条件不满足时照样拒绝。
@@ -175,6 +184,21 @@ echo 0     | sudo tee /sys/module/a100_unlock/parameters/a100_hbm_idle_ms   # �
 | 空闲降频 | 空闲后 `mclk_mhz` 下降，有负载后回到工作频率 |
 
 细节判据和每步的失败定位见 [`docs/VALIDATION.md`](docs/VALIDATION.md)。
+
+## 诊断工具：看 BAR0 到底哪些窗口能读
+
+A100 VBIOS 上有几个寄存器窗口读回来全是 `0xffffffff`（权限门 PLM），而紧挨着的 PLL、
+refresh、几何寄存器都正常——凭猜测写调频代码会在这里栽跟头。`tools/ga100_probe` 是一个
+只读的独立模块，把一张地址表逐个读出来打印，不写任何寄存器、随时可卸载：
+
+```sh
+cd tools/ga100_probe && make && sudo insmod ga100_probe.ko
+cat /sys/kernel/ga100_probe/dump
+sudo rmmod ga100_probe
+```
+
+它和解锁模块完全独立，所以**模块没加载时也能用**（这正是它的价值：先用它确认地址可访问性，
+再去改功能代码）。
 
 ## 卸载
 

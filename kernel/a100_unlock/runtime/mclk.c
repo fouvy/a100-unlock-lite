@@ -123,19 +123,23 @@ static bool a100_card_is_dead(struct a100_card *card)
 /*
  * The PLMs that gate host writes to the HBM PLL and to the refresh
  * programming are opened by the boot-time privileged transaction in the core.
- * If they read back closed, this module must not touch the clock at all.
+ *
+ * On an A100 VBIOS those two windows are not exposed at all: they read back
+ * all-ones while the per-instance PLL configuration, the refresh register, the
+ * geometry and the feature block are all live (measured; see the probe in
+ * tools/ga100_probe). Treating an unreadable PLM as "access denied" therefore
+ * refused every clock transition on exactly the cards this module runs on,
+ * even though the whole rest of the chain was readable. An unreadable window
+ * now means "no gate to inspect here" and the write path proves itself the
+ * only way it can: by reading the coefficient back.
  */
 static int a100_plm_check(struct a100_card *card, u32 first)
 {
 	u32 pll_plm = readl(card->bar + first + A100_FBPA_PLL_PLM);
 	u32 ref_plm = readl(card->bar + first + A100_FBPA_REFRESH_PLM);
 
-	if (inaccessible(pll_plm))
-		return a100_reason(card, -EIO, "HBM PLL PLM unreadable",
-				   first + A100_FBPA_PLL_PLM, pll_plm);
-	if (inaccessible(ref_plm))
-		return a100_reason(card, -EIO, "refresh PLM unreadable",
-				   first + A100_FBPA_REFRESH_PLM, ref_plm);
+	if (inaccessible(pll_plm) || inaccessible(ref_plm))
+		return 0;
 	if (!(pll_plm & A100_PLM_HOST_WRITE) || !(ref_plm & A100_PLM_HOST_WRITE)) {
 		if (!card->plm_warned) {
 			card->plm_warned = true;
@@ -177,7 +181,14 @@ static int a100_instances_scan(struct a100_card *card, u32 *mask, u32 *first,
 		if (inaccessible(geometry) || !geometry)
 			continue;
 		plm = readl(card->bar + base + A100_FBPA_REFRESH_PLM);
-		if (inaccessible(plm) || !(plm & A100_PLM_HOST_WRITE))
+		/*
+		 * Only a PLM that is readable and explicitly closed is a refusal.
+		 * An unreadable one means the window is not mapped on this VBIOS
+		 * (an A100 VBIOS does exactly that, see a100_plm_check), and the
+		 * refresh register right below it is the real test of whether
+		 * this instance can be driven.
+		 */
+		if (!inaccessible(plm) && !(plm & A100_PLM_HOST_WRITE))
 			return a100_reason(card, -EAGAIN, "refresh access closed",
 					   base + A100_FBPA_REFRESH_PLM, plm);
 		refresh = readl(card->bar + base + A100_FBPA_REFRESH);
@@ -862,6 +873,22 @@ int a100_clock_apply(struct a100_card *card, u32 coeff, bool idle)
 		return ret;
 
 	/*
+	 * Re-open the HBM PLL write gate now that traffic is stopped.
+	 *
+	 * The boot-time privileged transaction opens this gate, but the GSP
+	 * bring-up that runs when nvidia takes the card undoes it again, so on a
+	 * live driver it has to be taken here. Doing it inside the stop is what
+	 * makes the guarantee simple: every COEFF write this module can ever
+	 * make happens after this line and after the framebuffer stopped.
+	 *
+	 * The window reads back all-ones on an A100 VBIOS, so there is nothing
+	 * to verify here. A gate that did not open leaves the COEFF write
+	 * dropped, and a100_pll_apply() catches that on its own readback and
+	 * rolls back with the stop still held.
+	 */
+	a100_mc_write(card, A100_PLL_TOP_PLM, 0xffffffffu);
+
+	/*
 	 * A failed re-enumeration while we own the stop must not be swallowed:
 	 * with a broken scan the set of affected controllers is not known, and
 	 * neither the rest of this transition (which walks the possibly stale
@@ -1398,6 +1425,122 @@ static ssize_t mclk_ndiv_store(struct kobject *kobj, struct kobj_attribute *attr
 static struct kobj_attribute mclk_ndiv_attr = __ATTR(mclk_ndiv, 0644,
 						     mclk_ndiv_show, mclk_ndiv_store);
 static struct kobj_attribute mclk_mhz_attr = __ATTR(mclk_mhz, 0444, mclk_mhz_show, NULL);
+
+/* ------------------------------------------------------------------ */
+/* Read-only BAR0 window probe (diagnostic)                            */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Which windows still answer once nvidia/GSP has taken the card over cannot be
+ * assumed, and the answer is not the same on every VBIOS: a per-instance FBPA
+ * read can return 0xffffffff while a top-level or multicast alias on the same
+ * card is still live. This attribute reads a fixed table and prints what came
+ * back, so the question is answered by the card instead of by an assumption
+ * baked into a transition path.
+ *
+ * It writes nothing, takes no device lock and changes no state. A snapshot that
+ * races a transition is still far more useful than a wrong belief about which
+ * addresses exist; unreadable values are marked with the same test the
+ * transition code uses, so the two can never disagree about what "unreadable"
+ * means.
+ */
+struct a100_probe_entry {
+	const char *name;
+	u32 offset;
+};
+
+/*
+ * Top-level FBPA aliases and the feature block sit outside the per-instance
+ * window. registers.h names the first group GU_* for the core layer; the
+ * runtime layer does not include that header, so the addresses are repeated
+ * here together with the pinned name they came from.
+ */
+#define A100_PROBE_TOP_PLL_PLM		0x009a3c7cu	/* GU_FBPA_HBMPLL_PLM_OFFSET */
+#define A100_PROBE_TOP_PLL_CFG		0x009a3c90u
+#define A100_PROBE_TOP_PLL_COEFF	0x009a3c98u
+#define A100_PROBE_TOP_FBPA_PLM		0x009a0148u	/* GU_FBPA_PLM_OFFSET */
+#define A100_PROBE_TOP_FBPA_CFG_PLM	0x009a0168u	/* GU_FBPA_CONFIG_PLM_OFFSET */
+#define A100_PROBE_TOP_FBPA_CFG1	0x009a0204u	/* GU_FBPA_CFG1_OFFSET */
+#define A100_PROBE_TOP_ECC_PLM		0x009a0170u
+#define A100_PROBE_TOP_ECC_CTRL		0x009a0470u
+#define A100_PROBE_FEAT_ECC_READOUT	0x00823814u	/* GU_FEAT_ECC_READOUT_OFFSET */
+#define A100_PROBE_FEAT_READOUT_1	0x00823818u	/* GU_FEAT_READOUT_1_OFFSET */
+#define A100_PROBE_FEAT_SS0		0x0082381cu
+#define A100_PROBE_FEAT_SS1		0x00823820u
+
+static const struct a100_probe_entry a100_probe_table[] = {
+	{ "top.pll_plm",	A100_PROBE_TOP_PLL_PLM },
+	{ "top.pll_cfg",	A100_PROBE_TOP_PLL_CFG },
+	{ "top.pll_coeff",	A100_PROBE_TOP_PLL_COEFF },
+	{ "top.fbpa_plm",	A100_PROBE_TOP_FBPA_PLM },
+	{ "top.fbpa_cfg_plm",	A100_PROBE_TOP_FBPA_CFG_PLM },
+	{ "top.fbpa_cfg1",	A100_PROBE_TOP_FBPA_CFG1 },
+	{ "top.ecc_plm",	A100_PROBE_TOP_ECC_PLM },
+	{ "top.ecc_ctrl",	A100_PROBE_TOP_ECC_CTRL },
+	{ "mc.pll_cfg",		A100_PLL_MC_CFG },
+	{ "mc.pll_coeff",	A100_PLL_MC_COEFF },
+	{ "inst0.cfg1",		A100_FBPA_BASE + A100_FBPA_CFG1 },
+	{ "inst0.refresh_plm",	A100_FBPA_BASE + A100_FBPA_REFRESH_PLM },
+	{ "inst0.pll_plm",	A100_FBPA_BASE + A100_FBPA_PLL_PLM },
+	{ "inst0.pll_cfg",	A100_FBPA_BASE + A100_FBPA_PLL_CFG },
+	{ "inst0.pll_coeff",	A100_FBPA_BASE + A100_FBPA_PLL_COEFF },
+	{ "inst1.cfg1",		A100_FBPA_BASE + A100_FBPA_STRIDE + A100_FBPA_CFG1 },
+	{ "inst1.pll_coeff",	A100_FBPA_BASE + A100_FBPA_STRIDE + A100_FBPA_PLL_COEFF },
+	{ "feat.ecc_readout",	A100_PROBE_FEAT_ECC_READOUT },
+	{ "feat.readout_1",	A100_PROBE_FEAT_READOUT_1 },
+	{ "feat.ss0",		A100_PROBE_FEAT_SS0 },
+	{ "feat.ss1",		A100_PROBE_FEAT_SS1 },
+	{ "fb_stop.output",	A100_FB_STOP_OUTPUT },
+	{ "fb_stop.input",	A100_FB_STOP_INPUT },
+};
+
+static ssize_t probe_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	struct a100_card *card = a100_card_from_kobj(kobj);
+	size_t size = PAGE_SIZE;
+	int len = 0, n;
+	unsigned int i;
+	bool d0;
+
+	if (!card || a100_card_is_dead(card))
+		return -ENODEV;
+	if (!card->bar)
+		return -ENODEV;
+
+	d0 = card->pdev->current_state == PCI_D0;
+	n = scnprintf(buf + len, size,
+		      "pci=%s d0=%d paused=%d bound=%d fb_stopped=%d needs_power_cycle=%d\n",
+		      pci_name(card->pdev), d0, READ_ONCE(card->paused),
+		      READ_ONCE(card->bound), READ_ONCE(card->fb_stopped),
+		      READ_ONCE(card->needs_power_cycle));
+	len += n;
+	size -= n;
+
+	for (i = 0; i < ARRAY_SIZE(a100_probe_table); i++) {
+		const struct a100_probe_entry *e = &a100_probe_table[i];
+		u32 value;
+
+		/*
+		 * Only touch BAR0 on a card that is powered and mapped: a read
+		 * into a suspended function returns an error pattern rather
+		 * than failing, which would be indistinguishable from a
+		 * genuinely unreadable window.
+		 */
+		value = d0 ? readl(card->bar + e->offset) : 0;
+
+		n = scnprintf(buf + len, size, "%-18s %#010x = %#010x%s\n",
+			      e->name, e->offset, value,
+			      !d0 ? "  (device not in D0)"
+				  : (inaccessible(value) ? "  (unreadable)" : ""));
+		len += n;
+		size -= n;
+		if (size <= 1)
+			break;
+	}
+	return len;
+}
+
+static struct kobj_attribute probe_attr = __ATTR(probe, 0444, probe_show, NULL);
 static struct kobj_attribute card_status_attr = __ATTR(status, 0444, card_status_show, NULL);
 static struct kobj_attribute a100_status_attr = __ATTR(status, 0444, a100_status_show, NULL);
 
@@ -1405,6 +1548,7 @@ static struct attribute *a100_card_attrs[] = {
 	&mclk_ndiv_attr.attr,
 	&mclk_mhz_attr.attr,
 	&card_status_attr.attr,
+	&probe_attr.attr,
 	NULL,
 };
 

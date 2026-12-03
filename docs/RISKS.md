@@ -11,13 +11,16 @@
 
 ---
 
-## R1 · 整个模块未经真机验证（最高）
+## R1 · 真机验证只有一轮（最高）
 
-- **现象**：所有代码路径目前只做到"编译通过"（`./scripts/build-in-docker.sh` →
-  `build/kmod/a100_unlock.ko`）。没有任何一条真机执行记录，包括 FP64、ECC、P2P、mclk、idle。
-- **影响**：任何"应该可以"的推断都不成立；真机可能命中任何一条本表尚未预见的失败模式，
-  最坏情况是卡进入需要冷关机的状态。
-- **规避**：只在**可牺牲**的机器上首跑，并且这台机器上不要跑不能丢的数据——卡本身断电
+- **现象**：截至本记录，真机只跑过**一轮**完整流程（转成 A100 80GB PCIe 的 CMP 170HX，
+  Debian 13 / 6.12.118 / 驱动 615.71.09）。已验证：开机事务 `unlocked`、FP64/ECC/P2P
+  写入到位、显存从 1512 MHz 超到 1728 MHz（PLL 系数 `0x00014001` 回读确认）、
+  空闲降频有效并可按需恢复。**未验证**：ECC 的可见性（`nvidia-smi` 仍报 `N/A`，见 R2）、
+  长时间高负载稳定性、多卡并发超频、其它内核与驱动组合、以及断电/休眠往返。
+- **影响**：任何"应该可以"的推断都不成立；未知的失败模式仍可能出现，最坏情况是卡进入
+  需要冷关机的状态。
+- **规避**：只在**可牺牲**的机器上跑，并且这台机器上不要跑不能丢的数据——卡本身断电
   就能回到未解锁状态（本模块不写 VBIOS、不写熔丝、不改几何），但显存时钟/ECC 出问题时
   跑在上面的任务和文件系统可能先坏。准备好 `sudo ./packaging/remove.sh` 与
   `targets=` 置空两级退路，以及一次真正的断电。
@@ -95,17 +98,19 @@
   输入缓存在 `~/.cache/a100-unlock/`，离线环境用 `install.sh --offline DIR`。
   （`falcon_loader.bin` 随包但不用，缺它不影响。）
 
-## R7 · PLM 实际未开 → `-EACCES` → `mclk_blocked`，需 rebind/重启
+## R7 · PLM 窗口在 A100 VBIOS 上不可读，PLL 门必须运行期重开
 
-- **现象**：`status` 里该卡显示 `mclk_blocked`；设置 `mclk_ndiv` 后 `mclk_mhz` 不动。
-  运行期写 `0x9a3c7c` / `0x9a0168` 后面的 PLL/refresh 寄存器返回 `-EACCES`。
-- **影响**：内存时钟与 HBM idle 两个功能对该卡**永久失效**（本次生命周期内不再重试），
-  直到重新绑定驱动或重启。
-- **规避**：这两个 PLM 由 privileged 表打开、并由 handover **刻意不锁**；如果被别的固件
-  重新锁上，运行期层不会在设备被驱动持有时尝试解锁（那会需要走 SEC2，等于重跑整个事务）。
-  恢复办法：解绑/重绑 nvidia（`remove` + `rescan`，或直接 `modprobe -r nvidia` 再加载）
-  使解锁层重新获得窗口；最稳妥是重启走 initramfs 全流程。诊断时先看
-  `a100_unlock: plm feat=%#x rd=%#x wr=%#x …` 那行确认权限到底是谁的。
+- **现象（实测）**：`0x009a3c7c`（顶层 PLL PLM）、`0x009a0148`、`0x009a0168`、
+  `0x009a0170`，以及 per-instance 的 `0x900168` / `0x903c7c`，全部读回
+  `0xffffffff`；而同一张卡上 `0x903c90` / `0x903c98`（PLL CFG/COEFF）、
+  `0x902a0`（refresh）、`0x9a0204`（几何）、`0x9a0470`（ECC）都正常可读。
+  boot 事务确实写过这些 PLM 且回读匹配，但 GSP 一接管就失效。
+- **影响**：如果按"读不到 PLM 就是没权限"处理，整个时钟层在 A100 VBIOS 上永远
+  `-EAGAIN`，`mclk_valid` 恒为 0，profile capture 永远失败。
+- **规避**：代码把"读不到"当作"窗口未映射"（只有可读且明确关闭才拒绝），并在**停帧
+  缓冲之后**重写一次 `0x9a3c7c` 再写 COEFF。门的有效性由 COEFF 回读兜底：写不进去
+  时 `a100_pll_apply()` 读到旧值并回滚，帧缓冲保持停止。诊断用 `tools/ga100_probe`
+  看这些地址在当前卡上的真实值，不要凭推断。
 
 ## R8 · WPR2 置起后需要冷关机
 
@@ -136,6 +141,19 @@
   `mclk_ndiv` 仅用于确认参数被接受。`mclk_mhz` 读到 `0` 表示**没有新鲜读数**
   （此刻读不到 PLL，或设备刚脱离可访问状态），不是"频率掉到 0"；
   `status` 里的 `mclk_valid=0` 是同一个信号。
+
+### R10a · `nvidia-smi` 显示的显存频率不跟随 NDIV
+
+- **现象（实测）**：NDIV 已经改成 64（寄存器 `pll_coeff=0x00014001`，模块
+  `mclk_mhz=1728`），`nvidia-smi` 仍然报 `1512 MHz`，`clocks.max.memory` 也是 1512。
+- **成因**：A100 的显存频率在 RM/NVML 层是一个固定报告值——VBIOS 的 clock table 里
+  显存只有一档，RM 的 `Memory Clock Switching Type` 实测为 `Not Supported`。真实时钟
+  由 HBM PLL 的 NDIV 决定，NVML 不读它。
+- **影响**：用 `nvidia-smi` 判断超频是否生效会得到**错误结论**（以为没生效），
+  用 NVML 做监控/限频的框架（vLLM、DCGM、`nvidia-smi -lmc`）也全都看不到这个频率。
+- **规避**：判定超频只看两处——`/sys/kernel/a100_unlock/<bdf>/mclk_mhz`
+  与寄存器 `0x00900000 + n*0x4000 + 0x3c98` 的 `pll_coeff`。带宽/性能是否真的提升，
+  用实际负载测，不要问 `nvidia-smi`。
 
 ## R11 · 计数器寄生导致 HBM idle 可能永不生效
 
@@ -204,3 +222,18 @@
   （dracut `force_drivers` / initramfs-tools init-top 脚本 / mkinitcpio 把模块排在
   `MODULES` 里 nvidia 之前），改过 drop-in 后**重建过 initramfs**；(3) `targets` 非空。
   每次安装后都跑一遍 VALIDATION 的"加载顺序"检查项，别只看 `nvidia-smi` 能起来。
+
+### R16a · 模块被安装成 `a100_unlock.ko.xz`，内核拒绝加载
+
+- **现象（实测）**：`dmesg` 里一条 `a100_unlock` 都没有，`lsmod` 也没有；手动
+  `insmod a100_unlock.ko.xz` 报 `Invalid parameters`，而同一批字节解压成 `.ko`
+  后正常加载。init-top 用的是 `modprobe -q`，失败是静默的，所以整台机器看起来正常。
+- **成因**：`dkms install` 走 `make modules_install`，内核若开了
+  `CONFIG_MODULE_COMPRESS_XZ` 就会写成 `.ko.xz`。即使内核同时声称
+  `CONFIG_MODULE_DECOMPRESS=y`，实际加载仍可能被拒（Debian 6.12.118 实测如此）。
+- **影响**：模块从未加载、boot 事务从未执行，但没人会发现——除 GPU 仍带着上一次
+  开机留下的易失状态，看起来"解锁还在"。
+- **规避**：`packaging/install.sh` 在 `depmod` 之前把安装好的 `.ko.xz` 解压成 `.ko`。
+  内核升级后若模块被重建，重跑一次安装脚本，或手动
+  `unxz /lib/modules/$(uname -r)/updates/dkms/a100_unlock.ko.xz` 再 `depmod -a`。
+  判定方法：`lsmod | grep a100_unlock` 有输出，且 `dmesg | grep 'a100_unlock: unlocked'` 有记录。

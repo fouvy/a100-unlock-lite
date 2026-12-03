@@ -193,6 +193,22 @@ run make install-initramfs
 run make install-licenses
 
 # modprobe.d/softdep only matters once the module is visible to modprobe.
+#
+# dkms installs through `make modules_install`, which honours the kernel's
+# CONFIG_MODULE_COMPRESS_XZ and writes a100_unlock.ko.xz. A kernel that
+# advertises CONFIG_MODULE_DECOMPRESS=y can still refuse that file at load time
+# - measured on Debian 6.12.118+deb13-amd64: `insmod a100_unlock.ko.xz` fails
+# with "Invalid parameters" and leaves no dmesg record at all, so init-top's
+# silent `modprobe -q` dropped the module and the boot transaction never ran,
+# while the same bytes decompressed load fine. Store it uncompressed: the
+# smaller file buys nothing here and costs a silent, hard-to-diagnose failure.
+MODPATH="/lib/modules/$(uname -r)/updates/dkms"
+if [ "${DRY_RUN}" -eq 1 ]; then
+	printf '    + unxz -f %s/a100_unlock.ko.xz (if present)\n' "${MODPATH}"
+elif [ -f "${MODPATH}/a100_unlock.ko.xz" ]; then
+	run unxz -f "${MODPATH}/a100_unlock.ko.xz"
+fi
+
 run depmod -a "$(uname -r)"
 
 # ------------------------------------------------------------ 5. initramfs work

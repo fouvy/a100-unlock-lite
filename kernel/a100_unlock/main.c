@@ -62,18 +62,24 @@ module_param(a100_mclk_ndiv, int, 0644);
 MODULE_PARM_DESC(a100_mclk_ndiv, "HBM PLL NDIV override, 30..80, 0 = keep the boot profile");
 
 /*
- * The governor keeps its documented default (30 s) because the real opt-in for
- * touching the card at all is `targets=`: with no target the module returns
- * from init before it enumerates PCI, requests firmware or creates any runtime
- * state, so an unconfigured machine never reaches this code. Once the operator
- * has named a card they asked for the whole feature set, idle drop included;
- * silently shipping it disabled would drop a configured feature instead of
- * protecting anything. Setting 0 still turns the governor off explicitly, and
- * a100_mclk_ndiv=0 continues to keep the poll work out of the driver's DVFS.
+ * The idle governor ships off.
+ *
+ * It works - measured on a converted A100: 30 s after the last activity the
+ * PLL coefficient goes to NDIV 20 and the refresh interval follows - but it
+ * buys nothing on this part. The HBM does not train at a low enough voltage for
+ * a lower clock to save measurable power, so the only thing the extra
+ * transitions add is risk surface: every drop and every restore stops the
+ * framebuffer to move the PLL. The feature stays available for anyone who wants
+ * it (`a100_hbm_idle_ms=30000`), and 0 is an explicit, documented off switch
+ * that a100_hbm_sample() honours by restoring the busy clock and going quiet.
+ *
+ * The real opt-in for touching the card at all is still `targets=`: with no
+ * target the module returns from init before it enumerates PCI, requests
+ * firmware or creates any runtime state.
  */
-int a100_hbm_idle_ms = 30000;
+int a100_hbm_idle_ms;
 module_param(a100_hbm_idle_ms, int, 0644);
-MODULE_PARM_DESC(a100_hbm_idle_ms, "quiet time in ms before the HBM clock drops to the idle NDIV, 0 disables the governor (default: 30000)");
+MODULE_PARM_DESC(a100_hbm_idle_ms, "quiet time in ms before the HBM clock drops to the idle NDIV, 0 disables the governor (default: 0, off)");
 
 int a100_hbm_idle_ndiv = 20;
 module_param(a100_hbm_idle_ndiv, int, 0644);

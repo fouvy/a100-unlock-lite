@@ -1,4 +1,4 @@
-> 事实来源：源码（已编译通过），未经真机验证。
+> 事实来源：源码 + 一轮真机实测（2026-12-03，见下方"实测记录"）。未验证项已注明。
 
 # VALIDATION — 分阶段验收清单
 
@@ -8,16 +8,50 @@
 约定：
 
 - 所有 dmesg 串都取自源码里真实存在的字符串；`<bdf>` 形如 `0000:3b:00.0`。
-- 本清单**不含任何性能/功耗/带宽目标值**——模块尚未真机验证，这里只规定"怎么算通过"。
+- 本清单**不含任何性能/功耗/带宽目标值**。
 - 首次真机运行前务必读 [RISKS.md](RISKS.md)，尤其 R1、R5、R8。
 - 每次只改一个变量（一个模块参数、一个固件版本、一个驱动版本）。
+
+---
+
+## 实测记录（2026-12-03）
+
+**环境**：转成 A100 80GB PCIe 的 CMP 170HX ×2（`10de:20b5`），Debian 13，
+内核 6.12.118+deb13-amd64，驱动 615.71.09（open kernel module），IOMMU 在 BIOS 关闭。
+
+| 项 | 结果 | 证据 |
+|---|---|---|
+| 开机事务 | 通过 | `a100_unlock: unlocked`（两张卡） |
+| FP64 | 通过 | `feat.ss0=0x88888888`、`ss1=0x8`、`readout_1=0` |
+| ECC 写入 | 通过（硬件层） | `ecc_ctrl=0x20000061`，`hbm_ecc=1`，scrub 80 GiB 走完 |
+| ECC 可见性 | **未通过** | `nvidia-smi` 报 `N/A`；`-lmci` = `Not Supported`；InfoROM 无 EEN 对象 |
+| P2P | 通过 | 事务 `matched=1` |
+| 显存超频 | 通过 | NDIV 56→64，`pll_coeff=0x00014001`，`mclk_mhz=1728` |
+| 空闲降频 | 通过（但无收益） | 30 s 后 `pll_coeff=0x00011401`（NDIV 20, 540 MHz） |
+| `nvidia-smi` 反映真实频率 | **否** | 全程报 1512 MHz（R10a） |
+| 长时间高负载稳定性 | **未验证** | — |
+
+**结论**：核心四项（FP64/P2P/ECC 写入 + 显存超频）在真机成立；ECC 没有可观测性；
+显存频率必须用 sysfs/寄存器判定，不能用 `nvidia-smi`。
+
+### 两个实测踩到的坑
+
+1. **模块被装成 `.ko.xz`，内核拒绝加载**（R16a）。现象是 `dmesg` 里一条 `a100_unlock`
+   都没有、`lsmod` 也没有，但机器看起来完全正常。手动 `insmod *.ko.xz` 报
+   `Invalid parameters`，解压成 `.ko` 后正常。
+2. **`0x900168` 等 PLM 地址在本卡读回全 F**（R7）。按"读不到=没权限"处理会让整个
+   时钟层永久失败；实际同一张卡的 PLL/refresh/几何/ECC 寄存器都可读。
 
 ---
 
 ## 0. 前置体检（5 分钟，别跳过）
 
 - [ ] `lspci -nd ::0302` 显示 `10de:20b5`
-- [ ] `cat /proc/cmdline` 含 `iommu=pt`
+- [ ] DMA 对设备可见：`cat /proc/cmdline` 含 `iommu=pt`，**或者**该卡根本不在任何
+      IOMMU 组里（`ls /sys/bus/pci/devices/<bdf>/iommu` 不存在，
+      `ls -d /sys/kernel/iommu_groups/*` 为空，`dmesg` 无 `DMAR`/`IVRS`）。
+      BIOS 里关掉 IOMMU 时后一种成立，`iommu=pt` 就是多余的——判据是"DMA 直通"，
+      不是"命令行里必须有那个参数"（RISK R5）
 - [ ] Secure Boot 关闭：`mokutil --sb-state`（或已按你的环境签名）
 - [ ] 记下目标机当前的 nvidia 驱动版本：`cat /proc/driver/nvidia/version`
       → **这不是"必须等于 610.43.03"**。610.43.03 只是本模块固件包的来源版本；
@@ -31,6 +65,10 @@
         需要你按自己的 BDF 取消注释（或写内核命令行），否则模块保持 inert
 - [ ] 模块在 initramfs 内：`lsinitrd | grep a100_unlock`（dracut）或
       `grep -r a100_unlock /var/tmp/initramfs*`／对应发行版手段
+- [ ] **安装的是未压缩的 `.ko`**（不是 `.ko.xz`）：
+      `ls /lib/modules/$(uname -r)/updates/dkms/a100_unlock.*`
+      → 只有 `a100_unlock.ko`。压缩版在部分内核上会以 `Invalid parameters` 被静默拒绝，
+        模块从未加载而机器看起来正常（R16a）
 
 **通过判据**：以上全部成立。
 **失败时看哪里**：`targets` 为空 → 模块什么都不做（R15）；ID 不对 → VBIOS/熔丝前提不成立（R15）；
@@ -134,37 +172,47 @@
 ## 6. 内存时钟（`a100_mclk_ndiv`）
 
 - [ ] `/sys/kernel/a100_unlock/` 与每卡子目录存在：
-      `<pci_name>/{mclk_ndiv,mclk_mhz,status}`
-- [ ] `echo 0 > …/mclk_ndiv` → `dmesg` 出现 `HBM clock restored to the boot-time profile`
-- [ ] `echo <30..80 内的值> > …/mclk_ndiv` → `dmesg` 出现 `HBM NDIV now …`，且 `mclk_mhz` 变化
+      `<pci_name>/{mclk_ndiv,mclk_mhz,status,probe}`
+- [ ] 默认（`a100_mclk_ndiv=0`）下 `mclk_mhz` 就能读到启动频率且 `mclk_valid=1`
+      → 实测 1512 MHz / NDIV 56。这一项曾经恒为 0，因为 profile capture 在
+        per-instance PLM 读回全 F 时就退出了（R7）
+- [ ] `echo 64 > …/mclk_ndiv` → `dmesg` 出现
+      `HBM NDIV now 64 (1728MHz) coeff=0x00014001`，`mclk_mhz` 变 1728
+- [ ] `echo 0 > …/mclk_ndiv` → `dmesg` 出现 `HBM clock restored to the boot-time profile`，
+      `mclk_mhz` 回到 1512
 - [ ] `echo 100 > …/mclk_ndiv` → 被拒，并有
       `a100_unlock: ignoring a100_mclk_ndiv=…, valid values are 30..80 or 0`
-- [ ] 上调方向出现 `OVERCLOCK:` 日志
+- [ ] 上调方向出现 `OVERCLOCK: HBM NDIV 56 -> 64 (1512MHz -> 1728MHz, stock 1512MHz)`
+- [ ] `…/probe` 里的 `inst0.pll_coeff` 与 `mclk_mhz` 一致（寄存器级交叉验证）
+- [ ] **`nvidia-smi` 不会跟着变**（始终 1512 MHz）——这是预期，不是失败（R10a）
 
-**通过判据（关键）**：断言对象是 **`mclk_mhz` 和 `status`**，**不是** `mclk_ndiv`——
-后者读回的是**目标值**，读它等于自我证实（R10）。show 路径不碰 BAR0，所以它给不出硬件事实。
-`mclk_mhz` 应与 `27 MHz × NDIV / MDIV / PLDIV` 大致吻合。
+**通过判据（关键）**：断言对象是 **`mclk_mhz`、`status` 和 `probe` 里的 `pll_coeff`**，
+**不是** `mclk_ndiv`（读回的是目标值，R10），**也不是 `nvidia-smi`**（RM 的显存频率是固定
+报告值，R10a）。`mclk_mhz` 应等于 `27 MHz × NDIV / MDIV / PLDIV`；实测本卡 MDIV=PLDIV=1。
 **失败时看哪里**：
-`mclk_ndiv` 变了而 `mclk_mhz` 不动 → 先看 `status` 是否 `mclk_blocked`（PLM 未开 → R7，
-需 rebind/重启），否则是 GSP DVFS 覆盖（R3）；
+`mclk_ndiv` 变了而 `mclk_mhz` 不动 → 先看 `status` 是否 `mclk_blocked`，再看 `probe` 里
+`inst0.pll_coeff` 有没有跟着变（没变 = COEFF 写被丢弃 → R7 的门没开）；
 `runtime layer did not attach` / `runtime layer unavailable (%d), clock and idle knobs disabled`
-→ 运行期层没起来，检查 `runtime layer ready (mclk_ndiv=… hbm_idle_ms=… hbm_idle_ndiv=…)` 是否出现过；
+→ 运行期层没起来，检查 `runtime layer ready` 是否出现过；
 长时间不过门 → 六道门之一（nvidia 未绑定 / 非 D0 / MEMORY 位丢失 / `0x118234` 低字节≠`0xff` /
 `0x111240 & 7` 不在 `{3,5}` / 非 runtime-active）。
 不要在 30..80 内盲扫到边界（R12，无 VCO 校验）。
 
-## 7. HBM idle governor（`a100_hbm_idle_ms` / `a100_hbm_idle_ndiv`）
+## 7. HBM idle governor（`a100_hbm_idle_ms` / `a100_hbm_idle_ndiv`，默认关）
 
-- [ ] 默认 `30000` ms：卡空闲一段时间后 `mclk_mhz` 降到 `a100_hbm_idle_ndiv`（默认 20）对应的频率
+- [ ] 默认 `a100_hbm_idle_ms=0`：governor 不运行，`status` 里 `idle=0`，频率不下降
+- [ ] 显式开启：`echo 30000 > /sys/module/a100_unlock/parameters/a100_hbm_idle_ms`
+      → 空闲 30 s 后 `mclk_mhz` 降到 NDIV 20（540 MHz），`probe` 里 `pll_coeff=0x00011401`，
+        `refresh` 间隔从 `0x30` 变成 `0x180`
 - [ ] 产生 HBM 流量后，`mclk_mhz` 在轮询（20 ms）内回到 busy 频率
-- [ ] `echo 0 > /sys/module/a100_unlock/parameters/a100_hbm_idle_ms` → governor 关闭
-      （转入 1 s 慢轮询，仅维护；`mclk_mhz` 不再下降）
+- [ ] `echo 0` → 立刻恢复 busy 并停止采样
 
-**通过判据**：空闲→降频、加载→回频两个方向都能看到；关 governor 后不再降。
+**通过判据**：功能上双向可见；但**默认不开**。A100 的 HBM 不会随频率降压，降频省不到电，
+只多出两次停/启帧缓冲（见 `main.c` 里 `a100_hbm_idle_ms` 的说明）。
 **失败时看哪里**：`dmesg | grep 'activity counter coverage missing'` ——
 命中就说明 PMU 计数器覆盖凑不齐（必需 `{0x00380081, 0x00700000, 0x00000007}`），
-governor **永久判 busy**、idle 永不生效（R11）。这时接受 idle 不工作，
-把 `a100_hbm_idle_ms=0` 明确关掉，不要靠调小 `idle_ms` 去逼它，也不要去改 `0x10b*` 计数器。
+governor **永久判 busy**、idle 永不生效（R11）。这时保持默认关闭即可，
+不要靠调小 `idle_ms` 去逼它，也不要去改 `0x10b*` 计数器。
 若日志全无，先确认运行期层 attach（§6）与 `a100_hbm_idle_ms` 当前值。
 
 ## 8. 稳定性（长时间与压力）

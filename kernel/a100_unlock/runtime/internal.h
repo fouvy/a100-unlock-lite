@@ -53,7 +53,7 @@
  * the runtime layer stays meaningful even if the core forgets to set them.
  * The module itself is the opt-in (empty `targets=` returns from init before
  * any of this runs), so the governor keeps its documented default. */
-#define A100_HBM_IDLE_MS_DEFAULT	30000
+#define A100_HBM_IDLE_MS_DEFAULT	0	/* governor off by default; see main.c */
 #define A100_HBM_IDLE_NDIV_DEFAULT	20
 
 #define A100_POLL_MS			20	/* HBM governor sampling period */
@@ -105,6 +105,19 @@
 #define A100_PLL_MC_CFG			0x0098bc90u
 #define A100_PLL_MC_COEFF		0x0098bc98u
 #define A100_PRI_FENCE			0x001211fcu	/* serial-priv fence */
+
+/*
+ * Top-level FBPA HBM-PLL write gate. registers.h names it
+ * GU_FBPA_HBMPLL_PLM_OFFSET; the runtime layer keeps its own copy because it
+ * does not include the core header.
+ *
+ * Measured on an A100 VBIOS: this window and every other FBPA PLM read back
+ * all-ones while the per-instance PLL, the refresh register, the geometry and
+ * the feature block are all live. The gate is therefore write-only in
+ * practice, and it has to be taken again at run time because the boot-time
+ * privileged transaction that opens it is undone by the GSP bring-up.
+ */
+#define A100_PLL_TOP_PLM		0x009a3c7cu
 
 #define A100_PLL_NDIV_MASK		0x0000ff00u
 #define A100_PLL_MDIV_MASK		0x000000ffu
