@@ -128,7 +128,7 @@ host 侧回读 `0x821030` 是**唯一的成功判据**，日志为
 | ECC/MMU | `FEAT_ECC_PLM`、`0x1fa7c8` MMU_LOCK_CFG、`WPR_PLM_C0`、`WPR_PLM_D0` | `0xffffffff` | 可选 | |
 | FBPA | `0x9a0168` FBPA_CONFIG_PLM / `0x9a3c7c` FBPA_HBMPLL_PLM | `0xffffffff` | 必选 | **运行期依赖**：mclk/idle 要通过它们写 NDIV 与 refresh |
 | FBPA | `FBPA_PLL1_PLM`、`FBPA_PLL2_PLM` | `0xffffffff` | 可选 | 供运行期访问 HBM clock NDIV；该 bin 被 fuse 掉时不能拖垮事务 |
-| SM-RECONFIG | `SM_RECONFIG_OVR(0..7)` | `0x000000ff` | 可选 | 受 `sm_reconfig` 控制（默认写）；幂等，保留以复现 cmpunlocker 的最终状态。原地剔除，不改变它在表里相对 WPR1 的位置 |
+| SM-RECONFIG | `SM_RECONFIG_OVR(0..7)` | `0x000000ff` | 可选 | 受 `sm_reconfig` 控制（默认写）：8 个 GPC 各一个 TPC 使能覆盖，效果是**最后 4 个 SM 单元**（实测见下）。原地剔除，不改变它在表里相对 WPR1 的位置 |
 | WPR1 | `0x1fa820` WPR1_HI ← `0`，`0x1fa81c` WPR1_LO ← `0x1ffffe00` | — | 必选 | **表尾**：后续每次 Booter launch 都要求 WPR1 放下 |
 
 **怎么核对 `sm_reconfig`（实测）**：每条成功写入都会打 `a100_unlock: pass=n/M`，`M` 是本次
@@ -144,6 +144,20 @@ sudo dmesg | grep "pass=" | grep -cE "target=0x820a4|target=0x820a5"
 
 `sm_reconfig=1` 应为 8，`0` 应为 0。这一组寄存器不在 `probe` 的地址表里，读不到值，
 上面这条是唯一直接的观测手段。
+
+**效果怎么看（实测）**：这一组写的是每个 GPC 的 TPC 使能位图，效果体现在 SM 数量上。
+用 CUDA 的 `MULTIPROCESSOR_COUNT`（属性 `0x10`）读，不要用 `nvidia-smi`——后者只报 SM 时钟，
+根本不报 SM 数量：
+
+```sh
+python3 -c 'import ctypes as c; l=c.CDLL("libcuda.so.1"); l.cuInit(0); d=c.c_int();
+l.cuDeviceGet(c.byref(d),0); v=c.c_int(); l.cuDeviceGetAttribute(c.byref(v),0x10,d); print(v.value)'
+```
+
+`sm_reconfig=1` 实测 **122**。注意 A100 80GB PCIe 规格表是 108、完整 GA100 die 是 128：
+转换卡的熔丝自己定了一个下限，这个开关在它之上补最后 4 个，所以读数既不是 108 也不是 128。
+`sm_reconfig=0` 时的读数**本仓库还没有记录**——要做这个对照需要改配置后冷启动，
+拿到 118 才算把"4 个"钉死。
 
 交接表 `ga100_handover[]` 共 13 条：先复位 WPR/MMU-lock 范围
 （`0x1fa808←0`、`0x1fa804←0x1ffff000`、MMU_LOCK_ADDR_HI/LO、`0x1fa80c←0x28`），

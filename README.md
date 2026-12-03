@@ -8,6 +8,7 @@ conversion left off:
 | Capability | Switch |
 |---|---|
 | FP64 and full SM speed | `fma` |
+| 4 extra SM units | `sm_reconfig` |
 | PCIe P2P | `p2p` |
 | HBM ECC | `ecc` |
 | Memory clock control | `a100_mclk_ndiv` + sysfs |
@@ -27,6 +28,9 @@ driver 615.71.09:
   configuration writes read back correctly.
 - Memory clock went from 1512 MHz to **1728 MHz** (NDIV 64), PLL coefficient
   `0x00014001` confirmed by readback.
+- CUDA reports **122 SM** with `sm_reconfig` on. That is above A100 80GB PCIe's
+  spec-sheet 108 and below a whole GA100's 128: the fuses on a converted card
+  set their own floor, and this switch adds the last 4 on top of it.
 - **Driver-side behaviour is not verified** for FP64, P2P and ECC. Configured
   and read back is not the same as observed in an application — see
   [`docs/VALIDATION.md`](docs/VALIDATION.md) before you rely on any of them.
@@ -96,7 +100,7 @@ reference: [`docs/CONFIG.md`](docs/CONFIG.md).
 | `--targets clear` | — | name no card; the module stays inert even when loaded |
 | `--target <bdf\|vendor:device>` | repeatable | name one card; each occurrence replaces the whole list |
 | `--fma` | `on` `off` `default` | FP64 and full SM speed |
-| `--sm-reconfig` | `on` `off` `default` | cmpunlocker's per-GPC SM-RECONFIG block |
+| `--sm-reconfig` | `on` `off` `default` | the 4 extra SM units |
 | `--p2p` | `on` `off` `default` | PCIe peer-to-peer |
 | `--ecc` | `off` `auto` `force` `default` | HBM ECC. `auto` = `ecc=1` (only if the board asks), `force` = `ecc=2` — what a converted card needs |
 | `--mclk <MHz>` | `default` | memory clock; MHz is converted to NDIV (`27 × NDIV`) |

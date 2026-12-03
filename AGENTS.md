@@ -222,7 +222,7 @@ sysfs, `0444`**); three are read on every poll (`0644`).
 |---|---|---|---|
 | `targets=<BDF,...>` | empty | cold boot | empty = inert. Accepts full BDF or `vendor:device`; no `all` |
 | `fma=0/1` | 1 | cold boot | FP64 + full SM speed |
-| `sm_reconfig=0/1` | 1 | cold boot | cmpunlocker's SM-RECONFIG block; **no effect evidence claimed**, failure is not a transaction failure |
+| `sm_reconfig=0/1` | 1 | cold boot | the last 4 SM units — CUDA reports 122 SM with it on. The off/on comparison itself is not recorded here; failure of these optional writes is not a transaction failure |
 | `ecc=0/1/2` | 1 | cold boot | `2` = force; can only override "board says no", not missing silicon prerequisites |
 | `p2p=0/1` | 1 | cold boot | PCIe peer-to-peer |
 | `a100_mclk_ndiv=0..80` | 0 | runtime | 0 = follow boot frequency; `freq = 27 × NDIV` MHz |

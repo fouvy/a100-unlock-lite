@@ -6,6 +6,7 @@
 | 能力 | 开关 |
 |---|---|
 | FP64 / SM 满速 | `fma` |
+| 额外 4 个 SM 单元 | `sm_reconfig` |
 | PCIe P2P | `p2p` |
 | 显存 ECC | `ecc` |
 | 显存频率可调 | `a100_mclk_ndiv` + sysfs |
@@ -21,6 +22,8 @@ English: [`README.md`](README.md).
 
 - 开机事务成功并打出 `unlocked`；FP64、P2P、ECC 的配置写入到位且回读匹配。
 - 显存从 1512 MHz 超到 **1728 MHz**（NDIV 64），PLL 系数 `0x00014001` 已回读确认。
+- `sm_reconfig` 打开时，CUDA 报 **122 个 SM**。这个数高于 A100 80GB PCIe 规格表上的 108、
+  低于完整 GA100 的 128：转换卡的熔丝自己定了一个下限，这个开关在它之上再补最后 4 个。
 - **FP64、P2P、ECC 的驱动侧行为没有观测证据。** 配置成功、回读匹配，和"应用程序里能用"
   是两件事，依赖它们之前先看 [`docs/VALIDATION.md`](docs/VALIDATION.md)。
 
@@ -82,7 +85,7 @@ preset 里，要显式点名。
 | `--targets clear` | — | 不点名任何卡；模块即使加载也保持 inert |
 | `--target <bdf\|vendor:device>` | 可重复 | 点名一张卡；每出现一次就替换整个清单 |
 | `--fma` | `on` `off` `default` | FP64 与 SM 满速 |
-| `--sm-reconfig` | `on` `off` `default` | cmpunlocker 的每 GPC SM-RECONFIG 块 |
+| `--sm-reconfig` | `on` `off` `default` | 额外 4 个 SM 单元 |
 | `--p2p` | `on` `off` `default` | PCIe P2P |
 | `--ecc` | `off` `auto` `force` `default` | HBM ECC。`auto` = `ecc=1`（板卡说需要才写），`force` = `ecc=2`——转换卡要的是这个 |
 | `--mclk <MHz>` | `default` | 显存频率；MHz 会换算成 NDIV（`27 × NDIV`） |
