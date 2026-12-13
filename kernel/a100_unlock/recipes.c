@@ -146,7 +146,9 @@ static const struct gu_reg_write ga100_privileged[] = {
 	GU_OPTIONAL(GU_OPT_BLOCK_PLM(0xf0),  	0xffffffff),
 	GU_OPTIONAL(GU_OPT_BLOCK_PLM(0xf4),  	0xffffffff),
 	GU_OPTIONAL(GU_FEAT_ECC_PLM_OFFSET,  	0xffffffff),
-	GU_OPTIONAL(GU_MMU_LOCK_CFG_PLM_OFFSET,	0xffffffff),
+	/* Do not open GU_MMU_LOCK_CFG_PLM_OFFSET (0x1fa7c8): GA100 HBM never
+	 * modifies MMU_LOCK, and cards with OPT_ROW_REMAPPER_EN=1 rely on
+	 * VBIOS devinit's locked end-of-FB reservation (top 20 MiB). */
 	GU_OPTIONAL(GU_WPR_PLM_C0_OFFSET,    	0xffffffff),
 	GU_OPTIONAL(GU_WPR_PLM_D0_OFFSET,    	0xffffffff),
 	GU_WRITE(GU_FBPA_CONFIG_PLM_OFFSET, 0xffffffff),
@@ -210,14 +212,18 @@ static const struct gu_ecc_recipe ga100_ecc = {
 
 /* Post-FLR values measured on CMP 170HX. WPR1 is restored by SEC2; WPR2
  * is disabled by the last payload slot. These ranges use separate gates.
- * The list deliberately omits 0x9a0168 (FBPA config/status PLM) and 0x9a3c7c
+ * MMU_LOCK (0x1fa82c/0x1fa830) and its PLM (0x1fa7c8) are intentionally
+ * omitted: on GA100 cards with OPT_ROW_REMAPPER_EN=1, VBIOS devinit locks
+ * the top 20 MiB row-remapper hole there, and resetting MMU_LOCK to the
+ * unburned CMP 170HX disabled values (0x0 / 0x1ffffff0) causes nvidia-open
+ * GSP Booter Load to fail with error 0x57 (verified on 10x amdn220 cards,
+ * 2026-12-13).
+ * The list also omits 0x9a0168 (FBPA config/status PLM) and 0x9a3c7c
  * (HBMPLL PLM): the runtime layer writes the memory-clock and HBM-idle NDIV
  * through them after the handover, so both stay open to the host. */
 static const struct gu_reg_write ga100_handover[] = {
 	GU_OPTIONAL(GU_WPR_ADDR_HI_08_OFFSET,   0x00000000),
 	GU_OPTIONAL(GU_WPR_ADDR_LO_04_OFFSET,   0x1ffff000),
-	GU_OPTIONAL(GU_MMU_LOCK_ADDR_HI_OFFSET, 0x00000000),
-	GU_OPTIONAL(GU_MMU_LOCK_ADDR_LO_OFFSET, 0x1ffffff0),
 	GU_OPTIONAL(GU_WPR_CTL_0C_OFFSET,       0x00000028),
 	GU_HOST_LOCK_OPEN(GU_FBPA_PLM_OFFSET),
 	GU_HOST_LOCK_OPEN(GU_XVE_PLM_OFFSET),
@@ -225,7 +231,6 @@ static const struct gu_reg_write ga100_handover[] = {
 	GU_HOST_LOCK_OPEN(GU_OPT_BLOCK_PLM(0xdc)),
 	GU_HOST_LOCK_OPEN(GU_WPR_PLM_C0_OFFSET),
 	GU_HOST_LOCK_OPEN(GU_WPR_PLM_D0_OFFSET),
-	GU_HOST_LOCK_OPEN(GU_MMU_LOCK_CFG_PLM_OFFSET),
 	GU_HOST_LOCK_OPEN(GU_WPR_PLM_OFFSET),
 };
 
